@@ -70,11 +70,15 @@ class Profile:
 
 _GROUP = {"granularity": "per_group", "group_size": plan_mod.GROUP_SIZE}
 PROFILES = {
-    "xnnpack": Profile(torch.float32, "F32", {8: _GROUP, 4: _GROUP}, "mutable",
+    # XNNPACK groups only 4-bit weights (qd8-f32-qb4w kernels); INT8 is per channel (qd8-f32-qc8w), and the
+    # exporter refuses per-group INT8 before tracing.
+    "xnnpack": Profile(torch.float32, "F32", {8: {"granularity": "per_channel"}, 4: _GROUP}, "mutable",
                        {"precision_activation": 8, "method_activation": "dynamic_per_token"}),
     # QNN holds block weights only as LPBQ (4-bit multipliers per block); INT8 per-group raises on QNN/TensorRT.
     # Exported with quant_scope="all" (one HTP partition), where the cache is a 16-bit fixed-point activation.
-    "qnn": Profile(torch.float16, "INT16",
+    # Loaded in float32: quant_scope="all" exports trace in float32 (QNNExportConfig.float_type), so a float16
+    # model would only cost an extra float32 copy at export.
+    "qnn": Profile(torch.float32, "INT16",
                    {8: {"granularity": "per_channel"}, 4: {**_GROUP, "group_scale_bits": 4}}, "mutable"),
     "tensorrt": Profile(torch.float16, "F16", {8: {"granularity": "per_channel"}, 4: _GROUP}, "io_inplace"),
     "onnx": Profile(torch.float16, "F16", {8: {"granularity": "per_channel"}, 4: _GROUP}, "io_inplace"),
