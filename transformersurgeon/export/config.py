@@ -22,8 +22,9 @@ class BackendExportConfig:
             backend default from ``export/operations.py``.
         check_ir_validity: Let ExecuTorch validate the edge program.
         verbose: Print progress and error statistics.
-        float_type: Cast every component to this dtype before export (``None``
-            keeps each component's dtype).
+        float_type: Export the components in this dtype (``None`` keeps each
+            component's dtype). The cast is made on copies: the caller's model
+            keeps its dtype.
     """
 
     output_path: str

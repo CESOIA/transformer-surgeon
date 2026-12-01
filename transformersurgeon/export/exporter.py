@@ -8,7 +8,8 @@
 2. resolve the export components (input embedding, converted decoder stack,
    output head), converting the Hugging Face model with ``convert_for_export``
    when needed;
-3. move the components to CPU (tracing device) and to the requested dtype;
+3. move the components to CPU (tracing device) and to the requested dtype
+   (``float_type``: on copies, the caller's model keeps its dtype);
 4. call the backend's :meth:`Exporter.lower`, which traces, quantises, lowers
    and writes the artifact, and returns the result.
 
@@ -16,6 +17,7 @@ A backend is added by subclassing :class:`Exporter` in ``export/backends/`` and
 decorating it with :func:`register_exporter`.
 """
 
+import copy
 import os
 from typing import Any
 
@@ -84,6 +86,16 @@ def resolve_components(model_or_graph: Any, *, convert_options=None, verbose=Fal
                     "or tuple (embedding, decoder, final_layer).")
 
 
+def _in_dtype(modules: tuple, dtype) -> tuple:
+    """``modules`` with every floating parameter and buffer in ``dtype``: the modules themselves when they already
+    are, else copies, made in one deep copy so that a weight tied between two of them stays tied. The caller's
+    modules never change: the embedding and output head are usually the caller's own model's."""
+    tensors = [t for m in modules for t in (*m.parameters(), *m.buffers())]
+    if all(not t.is_floating_point() or t.dtype == dtype for t in tensors):
+        return modules
+    return tuple(m.to(dtype) for m in copy.deepcopy(modules))
+
+
 class Exporter:
     """Base class of the backend exporters (template method :meth:`export`).
 
@@ -110,7 +122,7 @@ class Exporter:
         check_components(self.backend, decoder)
         embedding, decoder, final_layer = _normalize_component_devices(embedding, decoder, final_layer)
         if config.float_type is not None:
-            embedding, decoder, final_layer = (m.to(config.float_type) for m in (embedding, decoder, final_layer))
+            embedding, decoder, final_layer = _in_dtype((embedding, decoder, final_layer), config.float_type)
 
         os.makedirs(os.path.dirname(os.path.abspath(config.output_path)), exist_ok=True)
         components = {"embedding": embedding, "decoder": decoder, "final_layer": final_layer, "config": model_config}

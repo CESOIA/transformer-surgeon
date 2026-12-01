@@ -67,6 +67,36 @@ def test_resolve_components_accepts_model_dict_and_tuple():
         resolve_components(object())
 
 
+def test_float_type_exports_copies_and_leaves_the_callers_model_alone(tmp_path):
+    """float_type casts copies of the components (one deep copy, so a tied weight stays tied): the embedding and
+    output head handed to the backend are the caller's own, and their dtype must not change. Components already
+    in that dtype are handed on as they are."""
+    from transformersurgeon.export.exporter import Exporter
+
+    class Components(Exporter):   # returns what a backend's lower() would receive
+        backend = "onnx"
+
+        def lower(self, components, config):
+            return components
+
+    def export(model):
+        config = BackendExportConfig(output_path=str(tmp_path / "m"), backend="onnx", max_seq_len=CACHE,
+                                     float_type=torch.float32)
+        return Components().export(model, config)
+
+    model = _model(torch.float16)
+    model.lm_head.weight = model.get_input_embeddings().weight   # tied, as many checkpoints are
+    got = export(model)
+    parts = [got["embedding"], got["decoder"], got["final_layer"]]
+    assert {p.dtype for m in parts for p in m.parameters() if p.is_floating_point()} == {torch.float32}
+    assert got["final_layer"].weight is got["embedding"].weight
+    assert model.get_input_embeddings().weight.dtype == model.lm_head.weight.dtype == torch.float16
+
+    model = _model()
+    got = export(model)
+    assert got["embedding"] is model.get_input_embeddings() and got["final_layer"] is model.lm_head
+
+
 # --------------------------------------------------------------------------- #
 # Real exports
 # --------------------------------------------------------------------------- #
@@ -202,6 +232,32 @@ def test_qnn_quantize_float_model_requires_quant_scope_all(tmp_path):
                           verbose=False)
     with pytest.raises(ValueError, match="quantize_float_model"):
         export_to_backend(_components(_model(), {"max_cache_len": CACHE}), cfg)
+
+
+def test_qnn_quant_scope_all_traces_in_float32():
+    from transformersurgeon.export.backends import QNNExportConfig
+
+    assert QNNExportConfig(output_path="m.pte", quant_scope="all").float_type == torch.float32
+    assert QNNExportConfig(output_path="m.pte", quant_scope="linear").float_type is None
+    assert QNNExportConfig(output_path="m.pte", quant_scope="all", float_type=torch.float16).float_type == torch.float16
+
+
+@caps.requires_qnn
+def test_qnn_quant_scope_all_exports_a_float16_model(tmp_path):
+    """Traced in float16, a quant_scope="all" graph keeps float16 casts next to its fixed-point tensors: HTP
+    rejects those operations ("mismatching datatypes 0x216 != 0x416") and the lowering fails. The export traces a
+    float32 copy instead, and the caller's model keeps its float16 weights."""
+    from transformersurgeon.export.backends import QNNExportConfig
+
+    model = _model(torch.float16, quantize_mlp=True)
+    pte = str(tmp_path / "model.pte")
+    cfg = QNNExportConfig(output_path=pte, soc_model="SM8850", max_seq_len=CACHE, quant_scope="all",
+                          convert_options={"max_cache_len": CACHE},
+                          calibration_token_ids=[[(i * 37 + j * 11) % 256 for j in range(8)] for i in range(2)],
+                          run_weight_mismatch_check=False, verbose=False)
+    export_to_backend(model, cfg)
+    assert os.path.getsize(pte) > 0
+    assert model.get_input_embeddings().weight.dtype == model.lm_head.weight.dtype == torch.float16
 
 
 @caps.requires_qnn

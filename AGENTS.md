@@ -116,8 +116,10 @@ Two dictionaries join the folders:
 
 `export_to_backend(model_or_components, config)` picks the exporter registered for `config.backend`
 (`export/exporter.py::EXPORTERS`) and runs `Exporter.export`: complete `convert_options` from
-`BACKEND_OPERATIONS`, convert the model with `convert_for_export` if needed, move the components to CPU and the
-requested dtype, then call the backend's `lower()`.
+`BACKEND_OPERATIONS`, convert the model with `convert_for_export` if needed, move the components to CPU and to
+`config.float_type` when set, then call the backend's `lower()`. The `float_type` cast is made on one deep copy of
+the components (a tied weight stays tied): the embedding and output head are the caller's own modules, and the
+caller's model keeps its dtype.
 
 | Backend | Config class | Module | Output |
 |---|---|---|---|
@@ -328,6 +330,13 @@ activations, W4 → 16a4w, W8 → 16a8w (tsurgeon's exact per-channel scales),
 float linears 16a16w → one partition. `keep_reference_module=True` returns the
 PT2E fake-quant model the .pte was lowered from (`result.reference_module`) —
 the host parity reference, because the x86 HTP simulator costs ~8 min/token at 1.5B.
+
+**`"all"` traces in float32.** `QNNExportConfig` sets `float_type=torch.float32` when `quant_scope="all"` and no
+`float_type` is given. Traced from a float16 model, the graph keeps float16 casts next to its fixed-point tensors:
+HTP rejects those operations (hundreds to thousands of `[ERROR] ... mismatching datatypes. 0x216 != 0x416`, i.e.
+FLOAT_16 next to UFIXED_POINT_16) and ExecuTorch's lowering then fails ("Tried to erase Node getitem_N but it still
+had 1 users"). A float16 model therefore costs one float32 copy at export; loading in float32 avoids it. Test:
+`test/export/test_exporter.py::test_qnn_quant_scope_all_exports_a_float16_model`.
 
 **16a16w and biases (`split_float_linear_bias`, default True).** A 16a16w linear computes its bias
 in int32 with scale `act_scale × weight_scale`; with 16-bit weights that scale is tiny (largest bias

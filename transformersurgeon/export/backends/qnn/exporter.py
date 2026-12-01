@@ -137,6 +137,11 @@ class QNNExportConfig(BackendExportConfig):
             self.kv_cache_bits = tuple(self.kv_cache_bits)
         if isinstance(self.kv_cache_bits, tuple) and len(set(self.kv_cache_bits)) == 1:
             self.kv_cache_bits = self.kv_cache_bits[0]  # (8, 8) is 8
+        if self.float_type is None and self.quant_scope == "all":
+            # Every tensor becomes fixed point. Traced from a float16 model, the graph keeps float16 casts next to
+            # the fixed-point tensors: HTP rejects those operations ("mismatching datatypes 0x216 != 0x416") and
+            # the lowering fails. Trace in float32; the generic exporter casts copies, not the caller's model.
+            self.float_type = torch.float32
 
 
 def _cache_bits(config: QNNExportConfig) -> tuple[int, int]:
