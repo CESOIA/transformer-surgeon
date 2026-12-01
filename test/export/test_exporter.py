@@ -126,6 +126,30 @@ def test_xnnpack_export_writes_a_program(tmp_path):
     assert os.path.getsize(pte) > 0 and result.pte_path == pte and os.path.isfile(result.manifest_path)
 
 
+@caps.requires_executorch
+def test_xnnpack_torchao_path_rejects_weight_groups_xnnpack_cannot_hold(tmp_path):
+    """XNNPACK groups only 4-bit weights, in groups of a multiple of 32 values. ExecuTorch checks both only deep in
+    its lowering (an AssertionError minutes into a large export); the exporter says so before tracing."""
+    from transformersurgeon.export.backends import XNNPACKExportConfig
+
+    def model(bits, group_size):
+        m = _model()
+        manager = FAMILIES["qwen2"].manager(m)
+        for key, value in {"precision": bits, "granularity": "per_group", "group_size": group_size,
+                           "precision_activation": 8, "method_activation": "dynamic_per_token"}.items():
+            manager.set("quantization", key, value, criteria="mlp")
+        manager.apply(hard=True, show_progress=False)
+        return m
+
+    cfg = XNNPACKExportConfig(output_path=str(tmp_path / "m.pte"), max_seq_len=CACHE, quant_path="torchao",
+                              run_weight_mismatch_check=False, verbose=False)
+    with pytest.raises(ValueError, match="groups only 4-bit weights.*per_channel"):
+        export_to_backend(model(8, 32), cfg)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        export_to_backend(model(4, 16), cfg)
+    assert not os.path.exists(cfg.output_path)
+
+
 @caps.requires_qnn
 def test_qnn_export_writes_a_program(tmp_path):
     from transformersurgeon.export.backends import QNNExportConfig

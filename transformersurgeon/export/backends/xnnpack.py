@@ -74,6 +74,36 @@ def build_quantizer_from_layer_info(layer_info: dict[str, dict[str, Any]]):
     return quantizer
 
 
+# XNNPACK's group-quantised GEMMs (qd8-f32-qb4w) hold only 4-bit weights, in groups of a multiple of 32 values.
+# ExecuTorch checks both only while lowering (an AssertionError deep inside to_edge_transform_and_lower, minutes
+# into a large export), so the torchao path checks them before anything is traced.
+_GROUP_BITS = 4
+_GROUP_MULTIPLE = 32
+
+
+def _names(items, shown=3):
+    """``a, b, c and 129 more`` for an error message."""
+    head = ", ".join(items[:shown])
+    return head if len(items) <= shown else f"{head} and {len(items) - shown} more"
+
+
+def _check_xnnpack_groups(layer_info: dict[str, dict[str, Any]]) -> None:
+    """Raise if a per-group layer has a weight format XNNPACK cannot hold."""
+    grouped = {name: info for name, info in layer_info.items() if info.get("group_size") is not None}
+    problems = []
+    wrong_bits = [f"{name} (INT{int(info['precision'])})" for name, info in grouped.items()
+                  if int(info["precision"]) != _GROUP_BITS]
+    if wrong_bits:
+        problems.append(f"XNNPACK groups only {_GROUP_BITS}-bit weights; quantise {_names(wrong_bits)} with "
+                        "granularity='per_channel'")
+    wrong_size = [f"{name} (group_size={info['group_size']})" for name, info in grouped.items()
+                  if int(info["group_size"]) % _GROUP_MULTIPLE]
+    if wrong_size:
+        problems.append(f"XNNPACK needs a group size that is a multiple of {_GROUP_MULTIPLE}: {_names(wrong_size)}")
+    if problems:
+        raise ValueError("XNNPACK torchao path: " + "; ".join(problems) + ".")
+
+
 def _torchao_quantize_linears(wrapper, layer_info: dict[str, dict[str, Any]]) -> dict[str, str]:
     """Swap each quantized linear's (already dequantized) weight for an
     IntxUnpackedToInt8Tensor carrying tsurgeon's exact scales. Returns
@@ -84,6 +114,7 @@ def _torchao_quantize_linears(wrapper, layer_info: dict[str, dict[str, Any]]) ->
         IntxUnpackedToInt8TensorActivationQuantization,
     )
 
+    _check_xnnpack_groups(layer_info)   # before any weight is swapped
     modules = dict(wrapper.named_modules())
     done = {}
     for name, info in layer_info.items():

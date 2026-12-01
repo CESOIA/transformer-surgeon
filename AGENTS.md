@@ -615,9 +615,14 @@ exactly what XNNPACK's qd8 kernels compute.
 
 Per-backend expressibility (see `export/`): TensorRT/ONNX: INT8 per-channel,
 INT4 per-channel or per-group (exact block DQ); INT8 per-group raises (no
-TensorRT INT8 block DQ). XNNPACK (`quant_path="torchao"`): any of the above for
-4/8 bit with dynamic int8 activations. QNN: per-channel only (HTP block quant is
-LPBQ, which cannot hold arbitrary group scales; per-group raises).
+TensorRT INT8 block DQ). XNNPACK (`quant_path="torchao"`, dynamic int8
+activations): INT8 per-channel, INT4 per-channel or per-group with a group size
+that is a multiple of 32 (qb4w kernels, which store the group scales in
+bfloat16); other per-group layers raise before tracing
+(`xnnpack.py::_check_xnnpack_groups`; ExecuTorch itself only asserts "Only 4b
+group quantization is supported" deep in the lowering). QNN: per-channel, or
+INT4 per-group with `group_scale_bits=4` (LPBQ, "QNN: block-wise W4" above);
+other per-group layers raise.
 
 ---
 
