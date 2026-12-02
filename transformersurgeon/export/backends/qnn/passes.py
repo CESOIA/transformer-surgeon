@@ -100,21 +100,23 @@ def _decompose_wrap_with_set_grad_enabled(graph_module: torch.fx.GraphModule) ->
     return rewritten
 
 
-class _BreakQuantAttrsBeforeFp16Linear:
+class _DequantizeBeforeFloatLinear:
     """
     Edge-dialect pass injected into QnnPassManager's pipeline after LayoutTransform.
 
-    `AnnotateQuantAttrs` sets QCOM_QUANT_ATTRS on activation outputs that feed Q ops.
-    `FoldQDQ` then removes those Q/DQ ops, but the annotation remains.  When a
-    float16 (un-quantized) linear node follows a quantized layer, its input tensor
-    carries QCOM_QUANT_ATTRS.  QNN's define_node reads that attribute to infer a
-    quantized dtype (uint8/int8) for the input, making FC(quantized-input, fp16-weight)
-    invalid → rejected.
+    `AnnotateQuantAttrs` sets QCOM_QUANT_ATTRS on activation outputs that feed Q ops, and
+    `FoldQDQ` removes the Q/DQ ops: on HTP that output is a fixed-point tensor for every
+    consumer. A float (un-quantised) linear reading it, e.g. a float k_proj next to a
+    quantised q_proj (quant_scope="linear"), would be FC(fixed-point input, float weight),
+    which QNN rejects.
 
-    This pass inserts `edge._to_copy(x, dtype=float16)` before each float16 linear
-    whose input has QCOM_QUANT_ATTRS.  The cast node's output is clean float16 (no
-    QCOM_QUANT_ATTRS), so QNN sees FC(float16 input, float16 weight) → accepted.
-    QNN handles the cast itself as OpCast(uint8 → float16).
+    This pass puts `tsurgeon::qnn_to_float` (QNN Dequantize: (code - offset) * scale)
+    between that tensor and each such linear, so the linear reads the dequantised values.
+    It used to insert `aten._to_copy(x, float16)`, which ExecuTorch lowers to QNN Cast
+    when only its input is quantised; Cast ignores the quantisation parameters (QNN
+    MasterOpDef), so the linear read the raw codes (0-255): on the x86 HTP simulator the
+    tests' tiny decoder with W8 q_proj/gate_proj gave a relative logit error of 1.46
+    against the PT2E reference.
     """
 
     def __init__(self):
@@ -127,7 +129,7 @@ class _BreakQuantAttrsBeforeFp16Linear:
         from executorch.exir.pass_base import PassResult
 
         linear_op = exir_ops.edge.aten.linear.default
-        _to_copy_op = exir_ops.edge.aten._to_copy.default
+        dequantize_op = exir_ops.edge.tsurgeon.qnn_to_float.default
 
         graph = graph_module.graph
         modified = False
@@ -138,7 +140,7 @@ class _BreakQuantAttrsBeforeFp16Linear:
 
             # Quantized linears: weight comes from a dequantize bypass node.
             # Those have QCOM_QUANT_ATTRS on the weight and QNN handles them via its
-            # quantized FC path.  Only float16 linears (plain fp16 weight param) need fixing.
+            # quantized FC path.  Only float linears (plain float weight param) need fixing.
             weight = node.args[1] if len(node.args) > 1 else None
             if isinstance(weight, torch.fx.Node) and weight.target in dq_ops:
                 continue
@@ -149,25 +151,31 @@ class _BreakQuantAttrsBeforeFp16Linear:
             if not input_node.meta.get(QCOM_QUANT_ATTRS):
                 continue
 
-            # Insert _to_copy to produce a clean float16 tensor without QCOM_QUANT_ATTRS.
+            # A float tensor (no QCOM_QUANT_ATTRS) holding the dequantised input.
             with graph.inserting_before(node):
-                cast_node = graph.call_function(
-                    _to_copy_op,
-                    (input_node,),
-                    {"dtype": torch.float16},
-                )
-                cast_node.meta = {
+                dequantized = graph.call_function(dequantize_op, (input_node,))
+                dequantized.meta = {
                     k: v for k, v in input_node.meta.items() if k != QCOM_QUANT_ATTRS
                 }
 
-            node.replace_input_with(input_node, cast_node)
+            node.replace_input_with(input_node, dequantized)
             modified = True
 
         if modified:
+            _register_float_seam_visitors()
             graph.eliminate_dead_code()
             graph_module.recompile()
 
         return PassResult(graph_module, modified)
+
+
+def _undelegated_seams(graph_module: torch.fx.GraphModule) -> list[str]:
+    """Names of ``tsurgeon::qnn_to_fixed`` / ``qnn_to_float`` nodes left outside the QNN delegate: no ExecuTorch
+    kernel runs them, so such a program would not run."""
+    from executorch.exir.dialects._ops import ops as exir_ops
+
+    seams = {exir_ops.edge.tsurgeon.qnn_to_fixed.default, exir_ops.edge.tsurgeon.qnn_to_float.default}
+    return [node.name for node in graph_module.graph.nodes if node.op == "call_function" and node.target in seams]
 
 
 def _canonicalize_pow_tensor_scalar(graph_module: torch.fx.GraphModule) -> int:
@@ -370,12 +378,17 @@ def _(x):
 @functools.lru_cache(maxsize=None)
 def _register_float_seam_visitors() -> None:
     """Register the QNN op builders of ``tsurgeon.qnn_to_fixed`` (Quantize) and ``tsurgeon.qnn_to_float``
-    (Dequantize) with ExecuTorch's Qualcomm backend, once. The tensor types come from the encodings: the
-    source's (fixed point or none) and the seam's own (``qnn_to_fixed``: the consumer's; ``qnn_to_float``:
-    none)."""
+    (Dequantize) with ExecuTorch's Qualcomm backend, once (``_FloatHiddenStateSeams``,
+    ``_DequantizeBeforeFloatLinear``). The tensor types come from the encodings: the source's (fixed point or
+    none) and the seam's own (``qnn_to_fixed``: the consumer's; ``qnn_to_float``: none). Their targets are not
+    ExecuTorch's quantise/dequantise operations, so ``FoldQDQ`` keeps them and ``NodeVisitor.get_node`` does not
+    look through them."""
     import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
     from executorch.backends.qualcomm.builders.node_visitor import NodeVisitor
-    from executorch.backends.qualcomm.builders.node_visitor_manager import register_node_visitor
+    try:
+        from executorch.backends.qualcomm.builders.node_visitor_manager import register_node_visitor
+    except ImportError:  # ExecuTorch 1.3
+        from executorch.backends.qualcomm.builders.node_visitor import register_node_visitor
     from executorch.backends.qualcomm.builders.qnn_constants import (
         QNN_OP_PACKAGE_NAME_QTI_AISW,
         OpDequantize,

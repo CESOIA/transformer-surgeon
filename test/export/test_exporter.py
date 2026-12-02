@@ -1,4 +1,5 @@
 """export/exporter.py and export/backends/: registry, real exports (capability-gated), graph passes."""
+import copy
 import json
 import os
 
@@ -311,6 +312,79 @@ def test_qnn_masked_softmax_minimum_takes_the_quantisation_of_its_input(tmp_path
         assert dequantize.target.__name__ == "dequantize_per_tensor.default"
         assert quantize.target.__name__ == "quantize_per_tensor.default"
         assert quantize.args[1:] == dequantize.args[1:]  # scale, zero point, integer range, dtype
+
+
+def _float_linears_read_quantised_inputs(reference):
+    """A copy of QNN's fake-quantised model in which each float linear whose input another (quantised) linear
+    quantises reads that input quantised and dequantised: on HTP it is one fixed-point tensor for both. Returns the
+    copy and how many linears it changed."""
+    module = copy.deepcopy(reference)
+    qd = torch.ops.quantized_decomposed
+    changed = 0
+    for node in list(module.graph.nodes):
+        if node.target != torch.ops.aten.linear.default or node.args[1].op != "get_attr":
+            continue   # not a linear, or a quantised one (its weight goes through a dequantise node)
+        x = node.args[0]
+        quantize = next((user for user in x.users if user.target == qd.quantize_per_tensor.default), None)
+        if quantize is None:
+            continue
+        with module.graph.inserting_before(node):
+            codes = module.graph.call_function(qd.quantize_per_tensor.default, (x, *quantize.args[1:]))
+            node.replace_input_with(x, module.graph.call_function(qd.dequantize_per_tensor.default,
+                                                                  (codes, *quantize.args[1:])))
+        changed += 1
+    module.recompile()
+    return module, changed
+
+
+@caps.requires_qnn
+def test_qnn_float_linear_next_to_a_quantised_one_reads_dequantised_values(tmp_path, monkeypatch):
+    """quant_scope="linear" with only q_proj and gate_proj quantised (8a8w): the float k_proj, v_proj and up_proj
+    read the RMSNorm outputs those two quantise, which HTP holds as uint8 codes. Run token by token on Qualcomm's x86
+    HTP simulator, the program reproduces its fake-quantised model with those inputs dequantised. (A QNN Cast in
+    front of the float linears passed them the raw codes: relative error 1.46.)"""
+    from executorch.backends.qualcomm._passes import RecomposeRmsNorm
+    from executorch.exir.pass_base import PassResult
+
+    from transformersurgeon.export.backends import QNNExportConfig
+
+    # A decomposed RMSNorm: ExecuTorch 1.5.1 fuses every RMSNorm atom into one aten.rms_norm, which HTP rejects with
+    # a float input and a fixed-point output and which has no CPU kernel (the export fails). Decomposed, its last
+    # multiply runs on the CPU.
+    monkeypatch.setattr(RecomposeRmsNorm, "call", lambda self, graph_module: PassResult(graph_module, False))
+    model = _model()
+    manager = FAMILIES["qwen2"].manager(model)
+    for layer in ("q_proj", "gate_proj"):
+        manager.set("quantization", "precision", 8, criteria=layer)
+        manager.set("quantization", "granularity", "per_channel", criteria=layer)
+    manager.apply(hard=True, show_progress=False)
+    options = {"max_cache_len": CACHE}
+    pte = str(tmp_path / "model.pte")
+    cfg = QNNExportConfig(output_path=pte, max_seq_len=CACHE, quant_scope="linear", keep_reference_module=True,
+                          calibration_token_ids=[[(i * 37 + j * 11) % 256 for j in range(CACHE)] for i in range(4)],
+                          convert_options=options, run_weight_mismatch_check=False, verbose=False)
+    reference = export_to_backend(_components(model, options), cfg).reference_module
+    dequantised, changed = _float_linears_read_quantised_inputs(reference)
+    assert changed == 3 * model.config.num_hidden_layers   # k_proj, v_proj, up_proj
+
+    from executorch.runtime import Runtime
+
+    runtime = Runtime.get()
+    if not runtime.backend_registry.is_available("QnnBackend"):
+        pytest.skip("ExecuTorch's runtime has no QNN backend (the x86 HTP simulator)")
+    method = runtime.load_program(pte).load_method("forward")
+    logits = lambda out: (out[0] if isinstance(out, (tuple, list)) else out).reshape(-1)
+    got, expected, fake_quantised = [], [], []
+    with torch.no_grad():
+        for position, token in enumerate([3, 17, 42, 5, 99, 7]):
+            args = [torch.tensor([token]), torch.tensor([position])]
+            got.append(logits(method.execute(args)))
+            expected.append(logits(dequantised(*args)))
+            fake_quantised.append(logits(reference(*args)))
+    got, expected, fake_quantised = torch.stack(got), torch.stack(expected), torch.stack(fake_quantised)
+    relative = lambda a, b: ((a - b).norm() / b.norm()).item()
+    assert relative(got, expected) < 1e-2            # measured 0.0026 (1.46 with the old QNN Cast)
+    assert relative(got, fake_quantised) < 5e-2      # measured 0.015: the float linears' inputs rounded to 8 bits
 
 
 # --------------------------------------------------------------------------- #

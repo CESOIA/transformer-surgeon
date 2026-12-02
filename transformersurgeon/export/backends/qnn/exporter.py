@@ -22,7 +22,7 @@ from ...quant_info import extract_layer_quant_info
 from ...wrapper import resolve_components_and_wrapper
 from ..executorch_base import ExecuTorchExporter
 from .passes import (
-    _BreakQuantAttrsBeforeFp16Linear,
+    _DequantizeBeforeFloatLinear,
     _FloatHiddenStateSeams,
     _canonicalize_pow_tensor_scalar,
     _decompose_wrap_with_set_grad_enabled,
@@ -35,6 +35,7 @@ from .passes import (
     _register_float_seam_visitors,
     _share_amin_quant_params,
     _split_float_linear_bias,
+    _undelegated_seams,
     _untie_shared_weights,
     make_split_graph_blocks_pass,
 )
@@ -348,6 +349,11 @@ class QNNExporter(ExecuTorchExporter):
             convert_linear_to_conv2d=lpbq or _resolve_linear_to_conv2d(wrapper, config),
             **self._edge_pass_options(wrapper, config, quantize),
         )
+        stranded = _undelegated_seams(edge.exported_program().graph_module)
+        if stranded:
+            raise RuntimeError(
+                f"QNN export: HTP rejected a Quantize/Dequantize seam ({stranded[:3]}); it has no CPU kernel, so "
+                "the program would not run.")
         self.write_program(edge, config, alloc_graph_input=True, alloc_graph_output=True)
         result = self.finalize(config, precision="mixed" if quantize else "full", wrapper=wrapper,
                                example_inputs=example_inputs, model_config=model_config,
@@ -473,16 +479,16 @@ class QNNExporter(ExecuTorchExporter):
             dep_table[split_pass] = [FoldQDQ]
             dep_table[TagQuantIO] = list(dep_table.get(TagQuantIO, [LayoutTransform])) + [split_pass]
         if quantize:
-            # Mixed precision: after FoldQDQ the quantisation annotation survives on
-            # activations feeding float16 linears, which makes their FC op invalid. Insert
-            # a float16 cast before them (after LayoutTransform, before TagQuantIO).
-            passes_job[_BreakQuantAttrsBeforeFp16Linear] = {
+            # Mixed precision: after FoldQDQ a float linear can read a fixed-point activation,
+            # which makes its FC op invalid. Insert a QNN Dequantize before it (after
+            # LayoutTransform, before TagQuantIO).
+            passes_job[_DequantizeBeforeFloatLinear] = {
                 QCOM_PASS_ACTIVATE_KEY: True,
                 QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY: {},
             }
-            dep_table[_BreakQuantAttrsBeforeFp16Linear] = [LayoutTransform]
+            dep_table[_DequantizeBeforeFloatLinear] = [LayoutTransform]
             dep_table[TagQuantIO] = list(dep_table.get(TagQuantIO, [LayoutTransform])) + [
-                _BreakQuantAttrsBeforeFp16Linear]
+                _DequantizeBeforeFloatLinear]
         if quantize and config.float_hidden_states:
             # Float16 hidden states: Quantize/Dequantize seams once the quantisation is folded into attributes.
             _register_float_seam_visitors()

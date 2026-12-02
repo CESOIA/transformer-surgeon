@@ -348,6 +348,19 @@ float linears 16a16w → one partition. `keep_reference_module=True` returns the
 PT2E fake-quant model the .pte was lowered from (`result.reference_module`) —
 the host parity reference, because the x86 HTP simulator costs ~8 min/token at 1.5B.
 
+**Float linears next to quantised ones (`"linear"`).** A float linear can read an activation that a quantised
+linear quantises (a float k_proj next to a W8 q_proj: one RMSNorm output), which HTP holds as fixed-point codes.
+`passes.py::_DequantizeBeforeFloatLinear` puts `tsurgeon::qnn_to_float` (identity in PyTorch, QNN `Dequantize` on
+HTP: the seam operation of float16 hidden states) in front of each such linear. Until 2026-12-02 it inserted
+`aten._to_copy`, which ExecuTorch lowers to QNN `Cast`; Cast ignores quantisation parameters, so the linear read
+the raw uint8 codes (tiny Qwen2, W8 q_proj/gate_proj, x86 simulator vs `reference_module`: relative logit error
+1.46; now 0.015, and 0.0026 against the reference with those inputs dequantised: on HTP both consumers share one
+8-bit tensor). `lower()` raises if a seam stays outside the delegate (it has no CPU kernel). Test:
+`test/export/test_exporter.py::test_qnn_float_linear_next_to_a_quantised_one_reads_dequantised_values`. On
+ExecuTorch 1.5.1 such a seam does not export with any RMSNorm atom: ExecuTorch fuses each into one
+`aten.rms_norm`, which fails HTP validation with a float input and a fixed-point output and has no CPU kernel. The
+test keeps the normalisation decomposed (it turns `RecomposeRmsNorm` off), so its last multiply falls back to the CPU.
+
 **`"all"` traces in float32.** `QNNExportConfig` sets `float_type=torch.float32` when `quant_scope="all"` and no
 `float_type` is given. Traced from a float16 model, the graph keeps float16 casts next to its fixed-point tensors:
 HTP rejects those operations (hundreds to thousands of `[ERROR] ... mismatching datatypes. 0x216 != 0x416`, i.e.
