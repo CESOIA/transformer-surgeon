@@ -123,6 +123,7 @@ Two dictionaries join the folders:
 | Change quantisation metadata read at export | `compression/quantization.py::export_quant_info` (the only reader of the private layer state), `export/quant_info.py` |
 | Change PT2E calibration / scale injection | `export/pt2e.py`, `export/pt2e_linear_quantizer.py` |
 | Change the runtime manifest | `export/manifest.py` (graph I/O names: `graph_io_names`) |
+| Change what an export reports about its lowered graph | `export/graph_summary.py` (`result.graph_summary`, `execution_features`) |
 | Change the generic export steps | `export/exporter.py` (`Exporter.export`, `resolve_components`) |
 | Change / add a backend | `export/backends/` (`xnnpack.py`, `qnn/`, `onnx/`, `tensorrt/`, shared ExecuTorch steps in `executorch_base.py`) |
 | Change the HF export | `hf/hf_export.py` |
@@ -157,6 +158,20 @@ config = TensorRTExportConfig(output_path="out/model.onnx", max_input_len=512,
 result = export_to_backend(model, config)   # full HF model, or {embedding, decoder, final_layer[, config]}
 print(result.onnx_path, result.manifest_path, result.engine_path)
 ```
+
+Every result also carries `graph_summary` (`export/graph_summary.py`): what the backend lowered. For an ExecuTorch
+program (XNNPACK, QNN) it reads the partitioned edge program (delegate partitions per backend, the operations left to
+the CPU, each delegate's operations); for ONNX and TensorRT it reads the ONNX graph (TensorRT's own fusions are not
+visible). Both give the kernel family of every weight-carrying linear in graph order (`float`, `channel8`, `group4`,
+`channel16`...), the quantise/dequantise operations on activations (QNN: its Quantize/Dequantize seams and the
+partition-boundary Q/DQ its preprocess adds), layout/type conversions (QNN: also each requantisation), and the
+operations between a KV cache stored in a quantised type and the attention that reads it.
+`execution_features(summary)` reduces it to the cost predictor's event vector `e` (`EXECUTION_FEATURES`); fusion
+breaks are not visible and are not part of it. A summary that fails warns and leaves `None`: it never fails an export.
+Tiny Qwen2, mixed 16/8/4: QNN 1 partition and no CPU operation; XNNPACK 36 partitions and 41 CPU operations (46 and 97
+with an int8 cache, which adds 32 decode operations before attention; QNN's 8-bit cache adds none). Tests: the
+`test_mixed_precision_*` exports of `test/export/test_kv_precision.py` (`_assert_graph_summary`),
+`test/export/test_exporter.py::test_execution_features_reduce_a_graph_summary`.
 
 Every backend writes `<artifact stem>.manifest.json` next to its artifact (`export/manifest.py::build_llm_manifest`):
 cache implementation, layout and dtype, per-layer key/value cache shapes (they differ per layer after pruning), dtypes

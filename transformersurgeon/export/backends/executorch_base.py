@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from ..checks import logit_error_stats, reference_logits
 from ..exporter import Exporter
+from ..graph_summary import summarize_executorch, summarize_or_warn
 from ..result import BackendExportResult, finalize_export_result
 
 
@@ -86,6 +87,7 @@ class ExecuTorchExporter(Exporter):
         from executorch.exir import ExecutorchBackendConfig
         from executorch.exir.passes import MemoryPlanningPass
 
+        self.graph_summary = summarize_or_warn(summarize_executorch, edge)
         planning = MemoryPlanningPass(alloc_graph_input=alloc_graph_input, alloc_graph_output=alloc_graph_output)
         program = edge.to_executorch(config=ExecutorchBackendConfig(memory_planning_pass=planning))
         with open(config.output_path, "wb") as f:
@@ -108,6 +110,7 @@ class ExecuTorchExporter(Exporter):
             inference_stats_fn=lambda: run_simple_inference_stats(wrapper, config.output_path, example_inputs),
             result_cls=ExecuTorchExportResult,
             model_config=model_config,
+            graph_summary=getattr(self, "graph_summary", None),
         )
 
 

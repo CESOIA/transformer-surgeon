@@ -26,6 +26,9 @@ class BackendExportResult:
     weight_mismatches: list[dict[str, Any]]
     inference_stats: dict[str, float] | None = None
     manifest_path: str = ""  # <artifact stem>.manifest.json (see build_llm_manifest)
+    # What the backend lowered (export/graph_summary.py): partitions, CPU fallbacks, conversions, Q/DQ operations,
+    # kernel family of every linear, KV-cache decoding. None if the summary could not be made.
+    graph_summary: dict[str, Any] | None = None
 
 
 def finalize_export_result(
@@ -42,6 +45,7 @@ def finalize_export_result(
     result_cls: type = BackendExportResult,
     model_config: Any | None = None,
     manifest: dict[str, Any] | None = None,
+    graph_summary: dict[str, Any] | None = None,
 ) -> BackendExportResult:
     """Run post-export sanity checks, write the manifest, and assemble the result.
 
@@ -102,6 +106,7 @@ def finalize_export_result(
         weight_mismatches=mismatches,
         inference_stats=stats,
         manifest_path=written_manifest,
+        graph_summary=graph_summary,
     )
 
 

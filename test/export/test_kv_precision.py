@@ -766,6 +766,27 @@ def _mixed_granularities(config, precisions=(16, 8, 4)):
     return sorted((bits, names[bits]) for _, _, bits in _mixed_layers(config, precisions) if bits != 16)
 
 
+# Kernel family of an unquantised projection (and of the output head) in each backend's graph.
+_UNQUANTISED_KERNEL = {"xnnpack": "float", "qnn": "channel16", "onnx": "float", "tensorrt": "float"}
+
+
+def _assert_graph_summary(result, backend, config, quantised_cache, precisions=(16, 8, 4)):
+    """The export's graph summary (export/graph_summary.py): one weight kernel per projection and for the output
+    head, in the families the mixed precisions give, and a quantised KV cache decoded before its attention reads it
+    (QNN's fixed-point cache is read as it is)."""
+    from transformersurgeon.export.graph_summary import execution_features
+
+    summary = result.graph_summary
+    families = {16: _UNQUANTISED_KERNEL[backend], 8: "channel8", 4: "group4"}
+    expected = [families[bits] for _, _, bits in _mixed_layers(config, precisions)] + [families[16]]
+    assert sorted(summary["linear_kernels"]) == sorted(expected)
+    events = execution_features(summary)
+    assert (events["kv_cache_read_ops"] > 0) == quantised_cache, events
+    if backend == "qnn":   # one HTP partition, nothing left to the CPU
+        assert summary["partitions"] == {"QnnBackend": 1} and events["cpu_fallback_ops"] == 0
+    return summary
+
+
 def _mixed_options(backend, kv_precision="full", **options):
     """The backend's convert options, completed as its exporter completes them (float16 graphs normalise in
     float32, as the pipeline exports them)."""
@@ -825,6 +846,7 @@ def test_mixed_precision_xnnpack_program_matches_pytorch(tmp_path, name):
     # The program's quantised linears: INT8 per channel, INT4 in groups.
     assert sorted(result.quantized_layers.values()) == sorted(g for _, g in _mixed_granularities(model.config))
     assert json.load(open(result.manifest_path))["kv_precision"] == name
+    _assert_graph_summary(result, "xnnpack", model.config, quantised_cache=name != "full")
 
     method = Runtime.get().load_program(pte).load_method("forward")
     got = torch.stack([method.execute([torch.tensor([token]), torch.tensor([t])])[0].reshape(-1)
@@ -850,6 +872,7 @@ def test_mixed_precision_onnx_model_matches_pytorch(tmp_path, name):
     manifest = json.load(open(result.manifest_path))
     assert sorted((q["precision"], q["granularity"]) for q in manifest["quantized_layers"].values()) == \
         _mixed_granularities(model.config)
+    _assert_graph_summary(result, "onnx", model.config, quantised_cache=name != "full")
     assert manifest["kv_precision"] == name
 
     try:
@@ -898,6 +921,7 @@ def test_mixed_precision_tensorrt_engine_matches_pytorch(tmp_path, release_cuda,
     manifest = json.load(open(result.manifest_path))
     assert sorted((q["precision"], q["granularity"]) for q in manifest["quantized_layers"].values()) == \
         _mixed_granularities(model.config, precisions)
+    _assert_graph_summary(result, "tensorrt", model.config, quantised_cache=name != "full", precisions=precisions)
     del model
     session = TensorRTLLMSession(result.manifest_path)
     assert {session.caches[f"past_{which}_0"].dtype for which in ("key", "value")} == \
@@ -957,6 +981,9 @@ def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits, float_hidde
     result = export_to_backend(model, cfg)
     reference = result.reference_module
     assert _qnn_stored_weights(reference) == _mixed_granularities(model.config)
+    summary = _assert_graph_summary(result, "qnn", model.config, quantised_cache=False)
+    # float_hidden_states: Quantize/Dequantize seams inside the one HTP partition.
+    assert ("tsurgeon.qnn_to_fixed.default" in summary["delegated_ops"]) == float_hidden
 
     method = runtime.load_program(pte).load_method("forward")
     got, fake_quantised = [], []

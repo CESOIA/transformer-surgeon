@@ -51,6 +51,7 @@ from ...config import BackendExportConfig
 from ...exporter import Exporter, register_exporter
 from ...manifest import build_llm_manifest, cache_scales, graph_io_names
 from ...quant_info import extract_layer_quant_info
+from ...graph_summary import summarize_onnx, summarize_or_warn
 from ...result import BackendExportResult, finalize_export_result
 from ...wrapper import resolve_components_and_wrapper
 from .quantization import apply_activation_quantization, apply_weight_quantization
@@ -264,6 +265,7 @@ def export_onnx(components: dict, config: ONNXExportConfig) -> ONNXExportResult:
         result_cls=ONNXExportResult,
         model_config=model_config,
         manifest=manifest,
+        graph_summary=summarize_or_warn(summarize_onnx, model),
     )
 
 

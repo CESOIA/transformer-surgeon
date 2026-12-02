@@ -30,6 +30,15 @@ NVFP4 everywhere, and every quantised cache on TensorRT, need ``cache_impl="io_r
 the runner writes them, see the manifest's ``cache_rows``). When a requested alternative needs one, every artifact
 of the run uses it, the reference included, so DeltaT_KV compares precisions on the same cache mechanism.
 
+Execution features. Every export records the event vector e of the residual (E4) from the lowered graph
+(``transformersurgeon/export/graph_summary.py``): delegate partitions, operations left to the CPU, layout/type
+conversions, quantise/dequantise operations, kernel-family switches between consecutive linears, and the operations
+that decode a quantised KV cache before attention reads it. They go to ``export_status.json``
+(``execution_features``) and to the ``e_*`` columns of ``index_artifacts.csv``; the whole summary (operation counts,
+linear kernels in execution order) to ``graph_summary.json`` next to the artifact. Fusion breaks are visible in
+neither an ExecuTorch nor an ONNX graph, and for TensorRT e describes the ONNX graph the engine is built from.
+``fit_predictor.py`` does not use e yet: its residual learns from f(c).
+
 FP8 and NVFP4 on TensorRT. TensorRT builds an engine that mixes INT8 weights with an FP8 KV cache, or with NVFP4
 (whose block scales are FP8), only on Blackwell or newer GPUs (compute capability >= 10.0); FP16/INT4 weights with
 them build on 8.9 too. The reference weights are INT8, so on an older target the FP8/NVFP4 artifacts of E2 (and of
@@ -263,6 +272,10 @@ def generate_one(spec, owner_dir: Path, model_source, args, profile, classes):
                 result = export_to_backend(model, config=config)
                 status["status"] = "ok"
                 status["artifacts"] = {k: str(v) for k, v in vars(result).items() if isinstance(v, (str, Path)) and v}
+                if result.graph_summary is not None:   # the execution features e of the residual (E4)
+                    from transformersurgeon.export.graph_summary import execution_features
+                    (out_dir / "graph_summary.json").write_text(json.dumps(result.graph_summary, indent=2))
+                    status["execution_features"] = execution_features(result.graph_summary)
             del model
         except Exception as exc:  # keep going: one unsupported mixed configuration must not stop the campaign
             status["status"] = "failed"
@@ -277,6 +290,7 @@ def generate_one(spec, owner_dir: Path, model_source, args, profile, classes):
 
 
 def write_index(out: Path, experiments, args, owners):
+    from transformersurgeon.export.graph_summary import EXECUTION_FEATURES
     rows = []
     for exp in experiments:
         for c in exp.configs:
@@ -291,6 +305,8 @@ def write_index(out: Path, experiments, args, owners):
                     "kv_in_artifact": c.kv == args.kv_ref or c.kv in args.kv_in_graph,
                     "artifact_owner": owner_name, "status": status.get("status", "missing"),
                     "artifact_dir": str((owner / args.backend / tag).relative_to(out)),
+                    **{f"e_{name}": status.get("execution_features", {}).get(name, "")
+                       for name in EXECUTION_FEATURES},
                 })
     with open(out / "index_artifacts.csv", "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))

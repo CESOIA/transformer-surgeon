@@ -418,6 +418,21 @@ def test_qnn_split_float_linear_bias_moves_only_float_biases_and_keeps_outputs()
         torch.testing.assert_close(gm(*inputs), before, rtol=1e-5, atol=1e-5)
 
 
+def test_execution_features_reduce_a_graph_summary():
+    from transformersurgeon.export.graph_summary import EXECUTION_FEATURES, execution_features
+
+    summary = {"format": "executorch", "partitions": {"XnnpackBackend": 3},
+               "cpu_ops": {"aten.index_put.default": 4, "aten.mean.dim": 2}, "delegated_ops": {},
+               "linear_kernels": ["float", "channel8", "channel8", "group4", "float"], "qdq_ops": 9, "convert_ops": 5,
+               "kv_cache_read_ops": 0}
+    events = execution_features(summary)
+    assert tuple(events) == EXECUTION_FEATURES
+    assert events == {"partitions": 3, "cpu_fallback_ops": 6, "convert_ops": 5, "qdq_ops": 9, "kernel_switches": 3,
+                      "kv_cache_read_ops": 0}
+    # An ONNX graph is one graph for its runtime; where it runs is the runtime's choice.
+    assert execution_features({**summary, "format": "onnx", "partitions": {}, "cpu_ops": {}})["partitions"] == 1
+
+
 def test_qnn_float_hidden_state_nodes_are_the_residual_joins_and_normalisations():
     from torch.export import export as torch_export
 
