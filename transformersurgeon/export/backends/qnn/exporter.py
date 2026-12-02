@@ -23,12 +23,16 @@ from ...wrapper import resolve_components_and_wrapper
 from ..executorch_base import ExecuTorchExporter
 from .passes import (
     _BreakQuantAttrsBeforeFp16Linear,
+    _FloatHiddenStateSeams,
     _canonicalize_pow_tensor_scalar,
     _decompose_wrap_with_set_grad_enabled,
+    _discard_after_annotation_passes,
     _float_attention_nodes,
+    _float_hidden_state_nodes,
     _kv_cache_write_kind,
     _kv_cache_write_predicate,
     _linear_block_sizes,
+    _register_float_seam_visitors,
     _share_amin_quant_params,
     _split_float_linear_bias,
     _untie_shared_weights,
@@ -120,6 +124,12 @@ class QNNExportConfig(BackendExportConfig):
     # quant_scope="all" only: keep the attention core (RoPE, KV cache, scores,
     # mask, softmax, A.V) in fp16 instead of 16-bit fixed point.
     float_attention_core: bool = False
+    # quant_scope="all" only: keep the hidden states between the blocks in float16 -- every residual join
+    # (AtomicSum) and normalisation (blocks/norm) -- with QNN Quantize/Dequantize at the seams, still one HTP
+    # partition. A massive activation (Qwen2.5's first token: ~1,590 in one channel) otherwise sets the 16-bit
+    # step of the residual stream for every token, and HTP and the fake-quantised model round later tokens' small
+    # values differently (AGENTS.md, QNN: activation calibration and masked softmax).
+    float_hidden_states: bool = field(default_factory=lambda: config_default("qnn", "float_hidden_states"))
     # quant_scope="all" only (and float_attention_core=False): bits of the fixed-point
     # KV cache. 8 gives the cache writes of every attention module an 8a8w configuration
     # (caches written by an index operation: "mutable", "io_scatter"); a (key bits, value
@@ -273,6 +283,9 @@ class QNNExporter(ExecuTorchExporter):
         if low_bit_cache and (config.quant_scope != "all" or config.float_attention_core):
             raise ValueError(f"QNNExportConfig.kv_cache_bits={config.kv_cache_bits!r} requires quant_scope='all' and "
                              "float_attention_core=False: only then is the KV cache a fixed-point activation.")
+        if config.float_hidden_states and config.quant_scope != "all":
+            raise ValueError("QNNExportConfig.float_hidden_states requires quant_scope='all' (with 'linear', every "
+                             "operation outside the compressed linears is float16 already).")
         _keep_gcc_cxx_runtime_global()   # before anything loads the QNN SDK
         wrapper, model_config, example_inputs = resolve_components_and_wrapper(components)
         layer_info = extract_layer_quant_info(wrapper)
@@ -385,6 +398,8 @@ class QNNExporter(ExecuTorchExporter):
                                                act_observer=act_observer)
             if config.float_attention_core:
                 quantizer.add_discard_nodes(_float_attention_nodes(module))
+            if config.float_hidden_states:
+                _discard_after_annotation_passes(quantizer, _float_hidden_state_nodes)
             if config.split_float_linear_bias:
                 split = _split_float_linear_bias(module, frozenset(layer_info))
                 if split:
@@ -468,6 +483,15 @@ class QNNExporter(ExecuTorchExporter):
             dep_table[_BreakQuantAttrsBeforeFp16Linear] = [LayoutTransform]
             dep_table[TagQuantIO] = list(dep_table.get(TagQuantIO, [LayoutTransform])) + [
                 _BreakQuantAttrsBeforeFp16Linear]
+        if quantize and config.float_hidden_states:
+            # Float16 hidden states: Quantize/Dequantize seams once the quantisation is folded into attributes.
+            _register_float_seam_visitors()
+            passes_job[_FloatHiddenStateSeams] = {
+                QCOM_PASS_ACTIVATE_KEY: True,
+                QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY: {"edge_program": None},   # the pass manager passes the program
+            }
+            dep_table[_FloatHiddenStateSeams] = [FoldQDQ, LayoutTransform]
+            dep_table[TagQuantIO] = list(dep_table.get(TagQuantIO, [LayoutTransform])) + [_FloatHiddenStateSeams]
         options["passes_job"] = passes_job
         options["dep_table"] = dep_table
         return options

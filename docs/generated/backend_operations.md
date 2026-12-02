@@ -7,6 +7,7 @@ Defaults per backend (— = chosen by the model dictionary):
 | `kv_cache` | convert option `cache_impl` | `mutable` | `mutable` | `io_inplace` | `io_inplace` |
 | `kv_precision` | convert option `kv_precision` | `full` | `full` | `full` | `full` |
 | `kv_cache_quantization` | config field `qnn.kv_cache_bits` | `kv_precision` | `16` | `kv_precision` | `kv_precision` |
+| `hidden_state_precision` | config field `qnn.float_hidden_states` | `float` | `False` | `float` | `float` |
 | `attention_kernel` | convert option `attn_impl` | `manual` | `manual` | `manual` | `manual` |
 | `masked_softmax` | convert option `masked_softmax` | `False` | `True` | `False` | `False` |
 | `rmsnorm` | convert option `rmsnorm_impl` | `rmsnorm_prescaled` | `rmsnorm_prescaled` | `rmsnorm_prescaled` | `rmsnorm_prescaled` |
@@ -74,6 +75,18 @@ Bits of a KV cache that the backend's own quantiser keeps as a fixed-point activ
 | qnn | `(8, 16)` | (key bits, value bits): only the key-cache writes get the 8a8w configuration; the value cache stays at 16 bits. Same requirements as 8. |
 | onnx | `kv_precision` (default) | Not chosen by a quantiser: the convert option kv_precision decides the cache. |
 | tensorrt | `kv_precision` (default) | Not chosen by a quantiser: the convert option kv_precision decides the cache. |
+
+### `hidden_state_precision`
+
+Precision of the hidden states between the blocks: the residual joins (blocks/layers/atomic_sum.py) and the normalisations (blocks/norm). Chosen by: config field `qnn.float_hidden_states`.
+
+| Backend | Option | Device operation |
+|---|---|---|
+| xnnpack | `float` (default) | The graph's float dtype: activations are quantised only inside linear layers. |
+| qnn | `False` (default) | Fixed point like every other operation with quant_scope='all' (float16 with 'linear'). |
+| qnn | `True` | Float16 on HTP, with QNN Quantize/Dequantize at the seams (one HTP partition). Needs quant_scope='all'. A massive activation no longer sets the 16-bit step of the residual stream: Qwen2.5-0.5B program vs fake-quantised model 6.3 % -> 2.6 %. |
+| onnx | `float` (default) | The graph's float dtype: activations are quantised only inside linear layers. |
+| tensorrt | `float` (default) | The graph's float dtype: activations are quantised only inside linear layers. |
 
 ### `attention_kernel`
 

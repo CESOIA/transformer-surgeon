@@ -45,6 +45,7 @@ def test_backend_config_defaults_come_from_the_dictionary():
     assert XNNPACKExportConfig(output_path="x").quant_path == config_default("xnnpack", "quant_path") == "pt2e"
     assert QNNExportConfig(output_path="x").quant_scope == default_for("qnn", "linear_quantization")
     assert QNNExportConfig(output_path="x").convert_linear_to_conv2d is False
+    assert QNNExportConfig(output_path="x").float_hidden_states is default_for("qnn", "hidden_state_precision")
     assert TensorRTExportConfig(output_path="x").int4_backend == "dequantize"
     assert ONNXExportConfig(output_path="x").backend == "onnx"
 
@@ -53,6 +54,9 @@ def test_check_config_choices_rejects_unlisted_options():
     check_config_choices("qnn", QNNExportConfig(output_path="x", quant_scope="all"))
     with pytest.raises(ValueError, match="not supported by the qnn backend"):
         check_config_choices("qnn", QNNExportConfig(output_path="x", quant_scope="everything"))
+    check_config_choices("qnn", QNNExportConfig(output_path="x", quant_scope="all", float_hidden_states=True))
+    with pytest.raises(ValueError, match="hidden_state_precision"):
+        check_config_choices("qnn", QNNExportConfig(output_path="x", float_hidden_states="fp16"))
     with pytest.raises(ValueError, match="int4"):
         check_config_choices("tensorrt", dataclasses.replace(TensorRTExportConfig(output_path="x"),
                                                               int4_backend="int4_magic"))

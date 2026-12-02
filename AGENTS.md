@@ -61,11 +61,11 @@ ONNX Runtime, a TensorRT engine, QNN's x86 HTP simulator) and compares it with i
 converted with the export's options and the same cache (`_twin`; XNNPACK's with the same int8 activations), which
 `test_mixed_precision_twin_is_the_compressed_model` checks against the compressed model's Hugging Face forward.
 QNN's program is compared with its fake-quantised reference module, and that module with the twin. Bounds:
-`MIXED_BOUNDS`, with the measured values. Tiny model: 18 tests, about 3 minutes. Qwen2.5-0.5B, one process per
+`MIXED_BOUNDS`, with the measured values. Tiny model: 19 tests, about 3 minutes. Qwen2.5-0.5B, one process per
 test (2026-12-01): about 40 minutes, up to 18 GB of RAM (QNN; XNNPACK 12 GB); relative logit error against the twin
 0.5–7 % (XNNPACK 6–7 %, its int8 activations), 13–36 % with a 4-bit cache, and QNN's simulator 6 % from its
 fake-quantised model (11–15 % with the additive mask, before masked softmax became QNN's default), which is 7 %
-(16-bit cache) and 19 % (8-bit) from the twin.
+(16-bit cache) and 19 % (8-bit) from the twin; with `float_hidden_states` 2.6 % and 2.7 % (16-bit cache).
 
 ---
 
@@ -395,8 +395,27 @@ compressed config measured against it isolates the weight compression. Tests: `t
   live position, always matched). Program vs reference with mixed 16/8/4 weights, 16-bit cache: tiny Qwen2
   0.077 -> 0.0007, Qwen2.5-0.5B 0.11 -> 0.063; reference vs float twin 0.047 -> 0.005 and 0.165 -> 0.066
   (`test_kv_precision.py::test_mixed_precision_qnn_program_matches_pytorch`). Qwen2.5-0.5B's remaining 6 % is
-  already there at token 0 and is not this limit (no add of the masked-softmax graph loses over 1 % to it): not
-  traced. `float_attention_core=True` also removes the mask's share.
+  not this limit (no add of the masked-softmax graph loses over 1 % to it) but the model's massive activation:
+  see float16 hidden states below. `float_attention_core=True` also removes the mask's share.
+- `QNNExportConfig.float_hidden_states=True` (default False, needs `quant_scope="all"`; `BACKEND_OPERATIONS`
+  `hidden_state_precision`) keeps every residual join (`AtomicSum`, `EXPORT_ROLE = "residual"`) and normalisation
+  (`blocks/norm`, `"norm"`) in float16 on HTP. Qwen2.5's first token has a massive activation (~1,590 in one
+  hidden channel, layers 3-21). Calibration starts every sequence at position 0, so the 16-bit residual-stream
+  scales cover it and their step is 0.012-0.026; later tokens' values (~0.1-0.2) are then 8-14 steps, and HTP
+  rounds about half of them 1-3 steps differently from the fake-quantised model. Qwen2.5-0.5B, mixed 16/8/4
+  weights, 16-bit cache, 6 tokens: program vs reference 0.063 -> 0.026, reference vs float twin 0.066 -> 0.027,
+  program vs twin 0.062 -> 0.033; same x86-simulator time (18.5 s/token) and .pte size, still one partition
+  without CPU operations, with 121 Quantize and 49 Dequantize seams. Not measured on a device. ExecuTorch has no
+  seams between the float and fixed-point operations of one partition (`AnnotateQuantAttrs` gives a float
+  operation its reader's encoding, `FoldQDQ` removes PT2E's quantise/dequantise nodes, and QNN's op builders
+  skip every dequantise node as a frozen weight's): `passes.py::_FloatHiddenStateSeams` inserts
+  `tsurgeon::qnn_to_fixed` (QNN Quantize) and `tsurgeon::qnn_to_float` (Dequantize). Both are identities in
+  PyTorch, so ExecuTorch's fake-tensor passes keep the program's outputs float32 (`quantize_per_tensor` seams
+  typed the logits int32). The quantiser picks the nodes after its own passes (`_discard_after_annotation_passes`:
+  `RecomposeRmsNorm` replaces the nodes of each normalisation). Checked with `rmsnorm_impl="rmsnorm_prescaled"`
+  (QNN's default), whose max-abs rescale keeps `x * x` within float16. Tests:
+  `test_kv_precision.py::test_mixed_precision_qnn_program_matches_pytorch[16-float-hidden]`,
+  `test_exporter.py::test_qnn_float_hidden_state_*`.
 - The row minimum of masked softmax takes the scale and zero point of the scores it is computed from
   (`passes.py::_share_amin_quant_params`, a custom annotation added in `_build_quantizer`): `aten.amin` returns
   one of its inputs, but the QNN quantiser's general rule gives its output an observer of its own. In a layer
@@ -696,7 +715,8 @@ Passed to `manager.set()`, `manager.apply()`, `manager.restore()`, etc.:
    pruned cache sizes) is resolved once at conversion (`finalize_*` methods), never inside `forward()`;
    never resize buffers in `forward()` (`torch.export` would trace a fresh tensor, not a mutable buffer).
 7. **Exporters find special atoms by their `EXPORT_ROLE` class attribute** (`"attention"` on `MHACausal`,
-   `"decoder_stack"` on `TransformerDecoder`), never by class name.
+   `"decoder_stack"` on `TransformerDecoder`, `"residual"` on `AtomicSum`, `"norm"` on the normalisation atoms),
+   never by class name.
 8. **`init_vcon()` must be called before `apply()`** when using VCON.
 9. **`manager.prepare_for_save()` before `export_to_hf()`** when applying manually (passing `manager=` to
    `export_to_hf` applies and prepares for you). Never call it before a backend export: it upcasts and dequantises.

@@ -301,6 +301,158 @@ def _float_attention_nodes(graph_module) -> list[str]:
     return names
 
 
+# EXPORT_ROLE of the blocks/ atoms whose operations QNNExportConfig.float_hidden_states keeps in float16.
+_HIDDEN_STATE_ROLES = frozenset({"residual", "norm"})
+
+
+def _is_hidden_state_node(node: torch.fx.Node) -> bool:
+    """Whether ``node`` belongs to a residual join (``AtomicSum``) or a normalisation (``blocks/norm``): the
+    ``EXPORT_ROLE`` of its innermost module. Nodes that ExecuTorch's passes create from such a node (with its
+    metadata) count too."""
+    if node.op != "call_function":
+        return False
+    stack = list(node.meta.get("nn_module_stack", {}).values())
+    if not stack:
+        return False
+    inner = stack[-1][1] if isinstance(stack[-1], tuple) else stack[-1]
+    return _export_role(inner) in _HIDDEN_STATE_ROLES
+
+
+def _float_hidden_state_nodes(graph_module) -> list[str]:
+    """Nodes kept fp16 inside a quant_scope="all" graph by ``QNNExportConfig.float_hidden_states``: every
+    residual join and normalisation, so the hidden states between the blocks stay float16 (Quantize/Dequantize
+    at the seams: ``_FloatHiddenStateSeams``). A massive activation (Qwen2.5's first token: ~1,590 in one
+    channel) otherwise sets the 16-bit step of the residual stream for every token."""
+    return [node.name for node in graph_module.graph.nodes if _is_hidden_state_node(node)]
+
+
+def _discard_after_annotation_passes(quantizer, select) -> None:
+    """Make ``quantizer`` leave the nodes named by ``select(graph_module)`` unannotated, chosen after the QNN
+    quantiser's own pre-annotation passes (``QnnQuantizer.transform_for_annotation``): ``RecomposeRmsNorm``
+    replaces the nodes of a normalisation by a new ``aten.rms_norm`` node, which names taken from the exported
+    graph miss. Adds to the nodes ``add_discard_nodes`` gave."""
+    transform = quantizer.transform_for_annotation
+
+    def transform_for_annotation(model):
+        model = transform(model)
+        quantizer.discard_nodes = set(quantizer.discard_nodes) | set(select(model))
+        return model
+
+    quantizer.transform_for_annotation = transform_for_annotation
+
+
+@torch.library.custom_op("tsurgeon::qnn_to_fixed", mutates_args=())
+def qnn_to_fixed(x: torch.Tensor) -> torch.Tensor:
+    """Seam from a float16 operation to the fixed-point operations reading it, in a QNN graph: lowered to QNN
+    Quantize with the encoding in the node's ``QCOM_QUANT_ATTRS``. The identity in PyTorch, so the graph's
+    tensors stay float for ExecuTorch's fake-tensor passes (a ``quantize_per_tensor`` node would type them int32
+    and, through them, the program's outputs)."""
+    return x.clone()
+
+
+@qnn_to_fixed.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("tsurgeon::qnn_to_float", mutates_args=())
+def qnn_to_float(x: torch.Tensor) -> torch.Tensor:
+    """Seam from a fixed-point tensor to the float16 operations reading it, in a QNN graph: lowered to QNN
+    Dequantize (the source's ``QCOM_QUANT_ATTRS`` give the encoding). The identity in PyTorch."""
+    return x.clone()
+
+
+@qnn_to_float.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+@functools.lru_cache(maxsize=None)
+def _register_float_seam_visitors() -> None:
+    """Register the QNN op builders of ``tsurgeon.qnn_to_fixed`` (Quantize) and ``tsurgeon.qnn_to_float``
+    (Dequantize) with ExecuTorch's Qualcomm backend, once. The tensor types come from the encodings: the
+    source's (fixed point or none) and the seam's own (``qnn_to_fixed``: the consumer's; ``qnn_to_float``:
+    none)."""
+    import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+    from executorch.backends.qualcomm.builders.node_visitor import NodeVisitor
+    from executorch.backends.qualcomm.builders.node_visitor_manager import register_node_visitor
+    from executorch.backends.qualcomm.builders.qnn_constants import (
+        QNN_OP_PACKAGE_NAME_QTI_AISW,
+        OpDequantize,
+        OpQuantize,
+    )
+
+    class _Seam(NodeVisitor):
+        qnn_op = None
+
+        def define_node(self, node, nodes_to_wrappers):
+            native = PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE
+            source, target = [self.define_tensor(n, node, self.get_tensor(n, node), native, nodes_to_wrappers)
+                              for n in (node.args[0], node)]
+            op = PyQnnManager.PyQnnOpWrapper(node.name, QNN_OP_PACKAGE_NAME_QTI_AISW, self.qnn_op)
+            op.AddInputTensors([source])
+            op.AddOutputTensors([target])
+            return op
+
+    register_node_visitor(type("QnnToFixed", (_Seam,), {"target": ["tsurgeon.qnn_to_fixed.default"],
+                                                         "qnn_op": OpQuantize.op_name}))
+    register_node_visitor(type("QnnToFloat", (_Seam,), {"target": ["tsurgeon.qnn_to_float.default"],
+                                                         "qnn_op": OpDequantize.op_name}))
+
+
+class _FloatHiddenStateSeams:
+    """Edge pass of ``QNNExportConfig.float_hidden_states``: after FoldQDQ and LayoutTransform, before TagQuantIO.
+
+    The quantiser left the hidden-state operations (``_float_hidden_state_nodes``) without annotations, so HTP
+    runs them in float16 inside the fixed-point graph, but ExecuTorch has no seams between the two:
+    ``AnnotateQuantAttrs`` gives a float operation the encoding of the fixed-point operation that reads it (an
+    RmsNorm with a float input and a fixed-point output, which HTP rejects), an operation reading a fixed-point
+    tensor gets a fixed-point input, and PT2E's own quantise/dequantise nodes are gone (``FoldQDQ``; QNN's op
+    builders also skip every dequantise node, taking it for a frozen weight's). This pass moves that encoding to a
+    ``tsurgeon.qnn_to_fixed`` node after each float operation that fixed-point operations read, and inserts a
+    ``tsurgeon.qnn_to_float`` node after each fixed-point tensor that float operations read."""
+
+    def __init__(self, edge_program=None):
+        self.edge_program = edge_program
+
+    def __call__(self, graph_module: torch.fx.GraphModule):
+        from executorch.backends.qualcomm.builders.utils import is_parameter
+        from executorch.backends.qualcomm.utils.constants import QCOM_BYPASS_NODE, QCOM_QUANT_ATTRS
+        from executorch.exir.dialects._ops import ops as exir_ops
+        from executorch.exir.pass_base import PassResult
+
+        graph = graph_module.graph
+        floats = [node for node in graph.nodes if _is_hidden_state_node(node)]
+        if not floats:
+            raise RuntimeError("QNNExportConfig.float_hidden_states: the edge graph has no residual join or "
+                               "normalisation (blocks/ atoms with EXPORT_ROLE 'residual' or 'norm').")
+        float_set = set(floats)
+        for node in floats:
+            encoding = node.meta.pop(QCOM_QUANT_ATTRS, None)   # a fixed-point reader's, from AnnotateQuantAttrs
+            readers = [user for user in node.users if user not in float_set and user.op != "output"]
+            if encoding is None or not readers:
+                continue
+            with graph.inserting_after(node):
+                seam = graph.call_function(exir_ops.edge.tsurgeon.qnn_to_fixed.default, (node,))
+            seam.meta["val"] = node.meta["val"]
+            seam.meta[QCOM_QUANT_ATTRS] = encoding
+            for user in readers:
+                user.replace_input_with(node, seam)
+        sources = dict.fromkeys(
+            arg for node in floats for arg in node.all_input_nodes
+            if arg not in float_set and arg.meta.get(QCOM_QUANT_ATTRS) and not arg.meta.get(QCOM_BYPASS_NODE)
+            and not is_parameter(arg, self.edge_program))
+        for source in sources:
+            with graph.inserting_after(source):
+                seam = graph.call_function(exir_ops.edge.tsurgeon.qnn_to_float.default, (source,))
+            seam.meta["val"] = source.meta["val"]
+            for user in [user for user in source.users if user in float_set]:
+                user.replace_input_with(source, seam)
+        graph.lint()
+        graph_module.recompile()
+        return PassResult(graph_module, True)
+
+
 # Operations that write the KV cache of an attention module: index_copy for the mutable
 # cache, index_put for io_scatter (functional or in place, before/after functionalisation).
 _KV_CACHE_WRITES = {

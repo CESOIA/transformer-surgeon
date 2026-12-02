@@ -139,6 +139,22 @@ BACKEND_OPERATIONS = {
             }} for backend in ("xnnpack", "onnx", "tensorrt")},
         },
     },
+    "hidden_state_precision": {
+        "description": "Precision of the hidden states between the blocks: the residual joins "
+                       "(blocks/layers/atomic_sum.py) and the normalisations (blocks/norm).",
+        "config_field": {"qnn": "float_hidden_states"},
+        "backends": {
+            "qnn": {"default": False, "options": {
+                False: "Fixed point like every other operation with quant_scope='all' (float16 with 'linear').",
+                True: "Float16 on HTP, with QNN Quantize/Dequantize at the seams (one HTP partition). Needs "
+                      "quant_scope='all'. A massive activation no longer sets the 16-bit step of the residual "
+                      "stream: Qwen2.5-0.5B program vs fake-quantised model 6.3 % -> 2.6 %.",
+            }},
+            **{backend: {"default": "float", "options": {
+                "float": "The graph's float dtype: activations are quantised only inside linear layers.",
+            }} for backend in ("xnnpack", "onnx", "tensorrt")},
+        },
+    },
     "attention_kernel": {
         "description": "How attention scores and the weighted sum are computed (blocks/attention/kernels).",
         "convert_option": "attn_impl",

@@ -344,6 +344,36 @@ def test_qnn_split_float_linear_bias_moves_only_float_biases_and_keeps_outputs()
         torch.testing.assert_close(gm(*inputs), before, rtol=1e-5, atol=1e-5)
 
 
+def test_qnn_float_hidden_state_nodes_are_the_residual_joins_and_normalisations():
+    from torch.export import export as torch_export
+
+    from transformersurgeon.export.backends.qnn.passes import _float_hidden_state_nodes
+
+    wrapper = build_wrapper(_components(_model(), {"max_cache_len": CACHE})).eval()
+    with torch.inference_mode():
+        gm = torch_export(wrapper, (torch.tensor([3]), torch.tensor([0]))).module()
+    chosen = [node for node in gm.graph.nodes if node.name in set(_float_hidden_state_nodes(gm))]
+    module = lambda node: list(node.meta["nn_module_stack"].values())[-1][0]   # innermost module path
+    blocks = range(len(wrapper.decoder.blocks))
+    # Every normalisation (the final one too) and residual join, and nothing of the attention, MLP or head.
+    assert {module(node) for node in chosen} == {"decoder.norm"} | {
+        f"decoder.blocks.{i}.{name}" for i in blocks for name in ("norm_in", "norm_out", "atomic_sum")}
+    joins = [node for node in chosen if module(node).endswith("atomic_sum")]
+    assert [node.target for node in joins] == [torch.ops.aten.add.Tensor] * 2 * len(blocks)
+    # The whole normalisation: the max-abs rescale (rmsnorm_prescaled) and the RMS operations.
+    assert {torch.ops.aten.abs.default, torch.ops.aten.rsqrt.default} <= {node.target for node in chosen}
+
+
+def test_qnn_float_hidden_states_requires_quant_scope_all():
+    from transformersurgeon.export.backends import QNNExportConfig
+    from transformersurgeon.export.backends.qnn.exporter import QNNExporter
+
+    assert QNNExportConfig(output_path="x").float_hidden_states is False
+    config = QNNExportConfig(output_path="x", quant_scope="linear", float_hidden_states=True)
+    with pytest.raises(ValueError, match="float_hidden_states requires quant_scope='all'"):
+        QNNExporter().lower(_components(_model(), {"max_cache_len": CACHE}), config)
+
+
 def test_qnn_share_amin_quant_params_skips_a_minimum_the_quantiser_left_float():
     pytest.importorskip("torchao")
     from torch.export import export as torch_export

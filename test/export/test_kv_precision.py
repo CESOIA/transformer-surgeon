@@ -732,6 +732,10 @@ MIXED_BOUNDS = {
     # The fake-quantised model against the twin: tiny 0.015, 0.015; Qwen2.5-0.5B 0.066, 0.19 (an 8-bit key cache
     # loses accuracy on Qwen2.5: a few key channels with large biases set its per-tensor step, AGENTS.md, KV cache).
     "qnn_quantiser": {16: (3e-2, 0.13), 8: (3e-2, 0.4)},
+    # float_hidden_states=True, the same two comparisons: tiny 0.0021, 0.015; Qwen2.5-0.5B 0.026, 0.027 (without it
+    # 0.063, 0.066 above: the first token's massive activation sets the 16-bit step of the residual stream).
+    "qnn_float_hidden": {16: (1e-2, 0.05)},
+    "qnn_float_hidden_quantiser": {16: (3e-2, 0.05)},
 }
 
 
@@ -925,13 +929,15 @@ def _qnn_stored_weights(reference):
 
 
 @caps.requires_qnn
-@pytest.mark.parametrize("bits", [16, 8])
-def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits):
+@pytest.mark.parametrize("bits, float_hidden", [pytest.param(16, False, id="16"), pytest.param(8, False, id="8"),
+                                                pytest.param(16, True, id="16-float-hidden")])
+def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits, float_hidden):
     """QNN with quant_scope="all", as the pipeline exports it: INT8 per channel and INT4 in LPBQ groups, FP16 layers
     as 16-bit weights, 16-bit activations, a 16- or 8-bit fixed-point cache (kv_cache_bits) and QNN's default masked
-    softmax (with the additive mask, HTP rounds the scores differently: AGENTS.md). Run token by token on
-    Qualcomm's x86 HTP simulator, the program reproduces the fake-quantised model it was lowered from
-    (keep_reference_module), and that model stays close to the twin, whose activations and cache are float."""
+    softmax (with the additive mask, HTP rounds the scores differently: AGENTS.md); also with float_hidden_states
+    (residual joins and normalisations in float16, seams in the HTP graph). Run token by token on Qualcomm's x86 HTP
+    simulator, the program reproduces the fake-quantised model it was lowered from (keep_reference_module), with
+    float32 logits, and that model stays close to the twin, whose activations and cache are float."""
     from executorch.runtime import Runtime
 
     from transformersurgeon.export import export_to_backend
@@ -946,7 +952,7 @@ def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits):
     calibration = None if PRETRAINED else [[(i * 37 + j * 11) % 256 for j in range(CACHE)] for i in range(4)]
     cfg = QNNExportConfig(output_path=pte, max_seq_len=CACHE, quant_scope="all", kv_cache_bits=bits,
                           keep_reference_module=True, run_weight_mismatch_check=False, convert_options=options,
-                          calibration_token_ids=calibration)
+                          calibration_token_ids=calibration, float_hidden_states=float_hidden)
     model = _mixed_model("qnn")
     result = export_to_backend(model, cfg)
     reference = result.reference_module
@@ -961,6 +967,8 @@ def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits):
             out = reference(*args)
             fake_quantised.append((out[0] if isinstance(out, (tuple, list)) else out).reshape(-1))
     got, fake_quantised = torch.stack(got), torch.stack(fake_quantised)
-    _assert_mixed_matches(got, fake_quantised, MIXED_BOUNDS["qnn"][bits])
+    assert got.dtype == torch.float32   # seams typed by their encoding would make it int32 (AGENTS.md)
+    bounds = "qnn_float_hidden" if float_hidden else "qnn"
+    _assert_mixed_matches(got, fake_quantised, MIXED_BOUNDS[bounds][bits])
     expected = _greedy_logits(_twin("qnn", _mixed_model("qnn"), options), MIXED_TOKENS)
-    _assert_mixed_matches(fake_quantised, expected, MIXED_BOUNDS["qnn_quantiser"][bits])
+    _assert_mixed_matches(fake_quantised, expected, MIXED_BOUNDS[bounds + "_quantiser"][bits])
