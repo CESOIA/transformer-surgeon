@@ -726,11 +726,12 @@ MIXED_BOUNDS = {
     # tiny 0.002, 0.002, 0.013, 0.0034, 0.0047; Qwen2.5-0.5B 0.011, 0.032, 0.36, 0.066, 0.32
     "tensorrt": {"full": (3e-2, 0.03), "int8": (3e-2, 0.07), "int4": (0.1, 0.6), "fp8": (3e-2, 0.15),
                  "nvfp4": (3e-2, 0.6)},
-    # The x86 HTP simulator against the fake-quantised model: tiny 0.18, 0.17; Qwen2.5-0.5B 0.11, 0.15.
-    "qnn": {16: (0.5, 0.25), 8: (0.5, 0.3)},
-    # The fake-quantised model against the twin: tiny 0.12, 0.11; Qwen2.5-0.5B 0.17, 0.24 (an 8-bit key cache loses
-    # accuracy on Qwen2.5: a few key channels with large biases set its per-tensor step, AGENTS.md, KV cache).
-    "qnn_quantiser": {16: (0.3, 0.35), 8: (0.3, 0.45)},
+    # The x86 HTP simulator against the fake-quantised model, with QNN's default masked softmax: tiny 0.0019, 0.0026;
+    # Qwen2.5-0.5B 0.063, 0.061 (with the additive mask: tiny 0.18, 0.17; Qwen2.5-0.5B 0.11, 0.15).
+    "qnn": {16: (1e-2, 0.12), 8: (1e-2, 0.12)},
+    # The fake-quantised model against the twin: tiny 0.015, 0.015; Qwen2.5-0.5B 0.066, 0.19 (an 8-bit key cache
+    # loses accuracy on Qwen2.5: a few key channels with large biases set its per-tensor step, AGENTS.md, KV cache).
+    "qnn_quantiser": {16: (3e-2, 0.13), 8: (3e-2, 0.4)},
 }
 
 
@@ -927,7 +928,8 @@ def _qnn_stored_weights(reference):
 @pytest.mark.parametrize("bits", [16, 8])
 def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits):
     """QNN with quant_scope="all", as the pipeline exports it: INT8 per channel and INT4 in LPBQ groups, FP16 layers
-    as 16-bit weights, 16-bit activations and a 16- or 8-bit fixed-point cache (kv_cache_bits). Run token by token on
+    as 16-bit weights, 16-bit activations, a 16- or 8-bit fixed-point cache (kv_cache_bits) and QNN's default masked
+    softmax (with the additive mask, HTP rounds the scores differently: AGENTS.md). Run token by token on
     Qualcomm's x86 HTP simulator, the program reproduces the fake-quantised model it was lowered from
     (keep_reference_module), and that model stays close to the twin, whose activations and cache are float."""
     from executorch.runtime import Runtime

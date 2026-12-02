@@ -63,8 +63,9 @@ converted with the export's options and the same cache (`_twin`; XNNPACK's with 
 QNN's program is compared with its fake-quantised reference module, and that module with the twin. Bounds:
 `MIXED_BOUNDS`, with the measured values. Tiny model: 18 tests, about 3 minutes. Qwen2.5-0.5B, one process per
 test (2026-12-01): about 40 minutes, up to 18 GB of RAM (QNN; XNNPACK 12 GB); relative logit error against the twin
-0.5–7 % (XNNPACK 6–7 %, its int8 activations), 13–36 % with a 4-bit cache, and QNN's simulator 11–15 % from its
-fake-quantised model, which is 17 % (16-bit cache) and 24 % (8-bit) from the twin.
+0.5–7 % (XNNPACK 6–7 %, its int8 activations), 13–36 % with a 4-bit cache, and QNN's simulator 6 % from its
+fake-quantised model (11–15 % with the additive mask, before masked softmax became QNN's default), which is 7 %
+(16-bit cache) and 19 % (8-bit) from the twin.
 
 ---
 
@@ -379,11 +380,23 @@ compressed config measured against it isolates the weight compression. Tests: `t
   tokens (`calibration/datasets.py::wikitext2_loader`), which fill every cache slot: 4,096 calibration tokens
   instead of 248, and a 12-minute export instead of 3.5 (Qwen2.5-0.5B; relative logit error 0.13 against the
   float model, same next token at 28 of 29 positions, on text outside the calibration data).
-- `convert_options={"masked_softmax": True}` (manual attention only): masked scores become `row min - 20`
-  (the vendor's `enable_masked_softmax`) instead of `score + mask_penalty`. It is the same function in float,
-  but a 16-bit quantized score tensor no longer spans [-65504, +1e4] (a ~1.15-logit step). Measured on Qwen2.5-1.5B 16a8w
-  all-op vs the same weights without activation quantization: KL 0.96 (old) -> 0.57 (decode calibration)
-  -> 0.36 (+ masked softmax), top-1 61 % -> 90 %.
+- `convert_options={"masked_softmax": True}` (manual attention only; QNN's default in `BACKEND_OPERATIONS`):
+  masked scores become `row min - 20` (the vendor's `enable_masked_softmax`) instead of `score + mask_penalty`.
+  It is the same function in float, but a 16-bit quantized score tensor no longer spans [-65504, +1e4] (a
+  ~1.15-logit step). Measured on Qwen2.5-1.5B 16a8w all-op vs the same weights without activation quantization:
+  KL 0.96 (old) -> 0.57 (decode calibration) -> 0.36 (+ masked softmax), top-1 61 % -> 90 %.
+  `resolve_convert_options` drops the default for a kernel without it (`attn_impl="sdpa"`);
+  `masked_softmax=False` gives the additive mask.
+- The additive mask also made the program differ from its fake-quantised reference. HTP's 16-bit add holds the
+  ratio of an input's scale to the output's scale only in steps of 2^-15 (one add `x + m` on the x86 simulator,
+  six mask sizes: the effective ratio was a multiple of 2^-15 each time, with no warning logged). The scores'
+  ratio is ~4.6e-5 and became 6.1e-5, so HTP scaled the scores by ~4/3 before rounding them to the ~1-logit
+  step: -0.41 became -1 on HTP and 0 in PyTorch, and one logit changes that attention weight by e (token 0, one
+  live position, always matched). Program vs reference with mixed 16/8/4 weights, 16-bit cache: tiny Qwen2
+  0.077 -> 0.0007, Qwen2.5-0.5B 0.11 -> 0.063; reference vs float twin 0.047 -> 0.005 and 0.165 -> 0.066
+  (`test_kv_precision.py::test_mixed_precision_qnn_program_matches_pytorch`). Qwen2.5-0.5B's remaining 6 % is
+  already there at token 0 and is not this limit (no add of the masked-softmax graph loses over 1 % to it): not
+  traced. `float_attention_core=True` also removes the mask's share.
 - The row minimum of masked softmax takes the scale and zero point of the scores it is computed from
   (`passes.py::_share_amin_quant_params`, a custom annotation added in `_build_quantizer`): `aten.amin` returns
   one of its inputs, but the QNN quantiser's general rule gives its output an observer of its own. In a layer

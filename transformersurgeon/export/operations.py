@@ -168,8 +168,11 @@ BACKEND_OPERATIONS = {
     "masked_softmax": {
         "description": "Masking by replacing masked scores instead of adding a penalty (manual kernel only).",
         "convert_option": "masked_softmax",
+        # QNN: on by default. With 16-bit scores, an additive -65504 widens the score scale to a ~1-logit step, and
+        # HTP's add, which holds scale ratios only in 2^-15 steps, rounds the scores onto it differently from the
+        # fake-quantised model (AGENTS.md, QNN: activation calibration and masked softmax).
         "backends": {
-            backend: {"default": False, "options": {
+            backend: {"default": backend == "qnn", "options": {
                 False: "Additive mask (-65504 on masked positions).",
                 True: "Masked scores replaced by (row minimum - 20); keeps quantised score ranges tight.",
             }} for backend in BACKENDS
@@ -371,7 +374,8 @@ def resolve_convert_options(backend, options=None):
     ``rmsnorm_impl``. When the attention kernel is not given, the backend default
     is used unless it is incompatible with the chosen cache, in which case the
     first compatible supported kernel is taken. Likewise, when the cache is not
-    given, a ``kv_precision`` that needs a particular cache on the backend selects it.
+    given, a ``kv_precision`` that needs a particular cache on the backend selects it,
+    and a default ``masked_softmax`` the chosen kernel cannot implement is turned off.
     """
     from .convert import resolve_convert_options as resolve_generic
 
@@ -399,6 +403,8 @@ def resolve_convert_options(backend, options=None):
             if ATTENTION_KERNELS[name].requires_cache in (None, cache) and required in (None, name):
                 resolved["attn_impl"] = name
                 break
+    if user.get("masked_softmax") is None and not ATTENTION_KERNELS[resolved["attn_impl"]].supports_masked_softmax:
+        resolved["masked_softmax"] = False   # a backend default (QNN) for a kernel without it: the additive mask
 
     for option, block_type in by_option.items():
         check_choice(backend, block_type, resolved[option])

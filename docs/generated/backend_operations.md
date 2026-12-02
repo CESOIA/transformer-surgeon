@@ -8,7 +8,7 @@ Defaults per backend (— = chosen by the model dictionary):
 | `kv_precision` | convert option `kv_precision` | `full` | `full` | `full` | `full` |
 | `kv_cache_quantization` | config field `qnn.kv_cache_bits` | `kv_precision` | `16` | `kv_precision` | `kv_precision` |
 | `attention_kernel` | convert option `attn_impl` | `manual` | `manual` | `manual` | `manual` |
-| `masked_softmax` | convert option `masked_softmax` | `False` | `False` | `False` | `False` |
+| `masked_softmax` | convert option `masked_softmax` | `False` | `True` | `False` | `False` |
 | `rmsnorm` | convert option `rmsnorm_impl` | `rmsnorm_prescaled` | `rmsnorm_prescaled` | `rmsnorm_prescaled` | `rmsnorm_prescaled` |
 | `batch_dim` | convert option `add_batch_dim` | `False` | `False` | `False` | `False` |
 | `linear_quantization` | config field `xnnpack.quant_path`, `qnn.quant_scope`, `tensorrt.int4_backend` | `pt2e` | `linear` | `qdq` | `dequantize` |
@@ -101,8 +101,8 @@ Masking by replacing masked scores instead of adding a penalty (manual kernel on
 |---|---|---|
 | xnnpack | `False` (default) | Additive mask (-65504 on masked positions). |
 | xnnpack | `True` | Masked scores replaced by (row minimum - 20); keeps quantised score ranges tight. |
-| qnn | `False` (default) | Additive mask (-65504 on masked positions). |
-| qnn | `True` | Masked scores replaced by (row minimum - 20); keeps quantised score ranges tight. |
+| qnn | `False` | Additive mask (-65504 on masked positions). |
+| qnn | `True` (default) | Masked scores replaced by (row minimum - 20); keeps quantised score ranges tight. |
 | onnx | `False` (default) | Additive mask (-65504 on masked positions). |
 | onnx | `True` | Masked scores replaced by (row minimum - 20); keeps quantised score ranges tight. |
 | tensorrt | `False` (default) | Additive mask (-65504 on masked positions). |

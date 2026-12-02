@@ -58,16 +58,20 @@ def test_check_config_choices_rejects_unlisted_options():
                                                               int4_backend="int4_magic"))
 
 
-@pytest.mark.parametrize("backend, cache, kernel", [
-    ("xnnpack", "mutable", "manual"), ("qnn", "mutable", "manual"),
-    ("onnx", "io_inplace", "manual"), ("tensorrt", "io_inplace", "manual"),
+@pytest.mark.parametrize("backend, cache, kernel, masked", [
+    ("xnnpack", "mutable", "manual", False), ("qnn", "mutable", "manual", True),
+    ("onnx", "io_inplace", "manual", False), ("tensorrt", "io_inplace", "manual", False),
 ])
-def test_resolve_convert_options_fills_backend_defaults(backend, cache, kernel):
+def test_resolve_convert_options_fills_backend_defaults(backend, cache, kernel, masked):
     options = resolve_convert_options(backend)
     assert (options["cache_impl"], options["attn_impl"], options["rmsnorm_impl"]) == (cache, kernel, "rmsnorm_prescaled")
+    assert options["masked_softmax"] is masked   # QNN: the additive mask's 16-bit score step is ~1 logit
 
 
 def test_resolve_convert_options_honours_aliases_and_compatibility():
+    # QNN's default masked softmax is dropped for a kernel that cannot implement it, kept when asked for.
+    assert resolve_convert_options("qnn", {"attn_impl": "sdpa"})["masked_softmax"] is False
+    assert resolve_convert_options("qnn", {"attn_impl": "sdpa", "masked_softmax": True})["masked_softmax"] is True
     assert resolve_convert_options("xnnpack", {"use_sdpa": True})["attn_impl"] == "sdpa"
     assert resolve_convert_options("qnn", {"rmsnorm_prescale": False})["rmsnorm_impl"] == "rmsnorm"
     assert resolve_convert_options("tensorrt", {"cache_impl": "io_paged"})["attn_impl"] == "paged"
