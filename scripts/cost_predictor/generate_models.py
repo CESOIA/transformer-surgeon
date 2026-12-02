@@ -37,7 +37,7 @@ that decode a quantised KV cache before attention reads it. They go to ``export_
 (``execution_features``) and to the ``e_*`` columns of ``index_artifacts.csv``; the whole summary (operation counts,
 linear kernels in execution order) to ``graph_summary.json`` next to the artifact. Fusion breaks are visible in
 neither an ExecuTorch nor an ONNX graph, and for TensorRT e describes the ONNX graph the engine is built from.
-``fit_predictor.py`` does not use e yet: its residual learns from f(c).
+``fit_predictor.py`` adds e to the residual's inputs (R(c, e)) when every measured E4 artifact has it.
 
 FP8 and NVFP4 on TensorRT. TensorRT builds an engine that mixes INT8 weights with an FP8 KV cache, or with NVFP4
 (whose block scales are FP8), only on Blackwell or newer GPUs (compute capability >= 10.0); FP16/INT4 weights with

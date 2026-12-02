@@ -166,8 +166,10 @@ visible). Both give the kernel family of every weight-carrying linear in graph o
 `channel16`...), the quantise/dequantise operations on activations (QNN: its Quantize/Dequantize seams and the
 partition-boundary Q/DQ its preprocess adds), layout/type conversions (QNN: also each requantisation), and the
 operations between a KV cache stored in a quantised type and the attention that reads it.
-`execution_features(summary)` reduces it to the cost predictor's event vector `e` (`EXECUTION_FEATURES`); fusion
-breaks are not visible and are not part of it. A summary that fails warns and leaves `None`: it never fails an export.
+`execution_features(summary)` reduces it to the cost predictor's event vector `e` (`EXECUTION_FEATURES`):
+`scripts/cost_predictor/generate_models.py` records it for every artifact and `fit_predictor.py`'s residual learns
+from it next to f(c) (`--residual-inputs`; `CostPredictor.predict(..., events=)` then needs the candidate's `e`, so
+a search exports each candidate). Fusion breaks are not visible and are not part of it. A summary that fails warns and leaves `None`: it never fails an export.
 Tiny Qwen2, mixed 16/8/4: QNN 1 partition and no CPU operation; XNNPACK 36 partitions and 41 CPU operations (46 and 97
 with an int8 cache, which adds 32 decode operations before attention; QNN's 8-bit cache adds none). Tests: the
 `test_mixed_precision_*` exports of `test/export/test_kv_precision.py` (`_assert_graph_summary`),

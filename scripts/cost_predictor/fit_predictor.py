@@ -21,7 +21,9 @@ Steps (the estimation of delta and DeltaT_KV, then the overall experimental plan
 3. E2: DeltaT_KV(b_KV, P[, G]) = T(reference weights, b_KV) - T(c_ref).
 4. E3: S_KV = DeltaT_KV(b_KV; W4) - DeltaT_KV(b_KV; W8), the weight-KV separability check (reported only).
 5. E4: residuals r_pre = T_meas^pre - T_struct^pre and r_dec = (T_meas^dec(G_max) - T_struct^dec(G_max)) / G_max,
-   learned per prompt length P from the configuration features f(c); delta and DeltaT_KV are frozen first.
+   learned per prompt length P from the configuration features f(c) and the execution features e of each artifact
+   (R(c, e); the e_* columns generate_models.py writes to index_artifacts.csv, --residual-inputs); delta and
+   DeltaT_KV are frozen first.
 6. E5: errors of T_ref ("reference"), T_ref + DeltaT_comp ("structured") and the full predictor ("full"), per P
    and G, for the prefill, the first G decode steps and the whole request (prefill + G decode steps).
 
@@ -126,6 +128,31 @@ def load_experiments(out: Path, plan, metric, backend, keep_throttled, results_n
         specs = {cid: json.loads((exp_dir / "models" / cid / "spec.json").read_text()) for cid in configs}
         data[name] = ExperimentData(specs, load_results(exp_dir / results_name, metric, backend, keep_throttled))
     return data
+
+
+def load_events(out: Path, backend):
+    """Execution features e of every artifact, from the ``e_*`` columns generate_models.py writes to
+    ``index_artifacts.csv``: ``{(config_id, P): {name: value}}`` (P None: one graph for every P). Rows without
+    them are left out; {} without an index."""
+    path = out / "index_artifacts.csv"
+    if not path.is_file():
+        return {}
+    events = {}
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            if backend and (row.get("backend") or backend) != backend:
+                continue
+            values = {name[2:]: (row[name] or "").strip() for name in row if name.startswith("e_")}
+            if not values or not all(values.values()):
+                continue
+            P = None if (row.get("P") or "all") == "all" else int(row["P"])
+            events[(row["config_id"], P)] = {name: float(value) for name, value in values.items()}
+    return events
+
+
+def events_of(events, config_id, P):
+    """e of a configuration's artifact at P (or of its graph shared by every P), None if not recorded."""
+    return events.get((config_id, P)) or events.get((config_id, None))
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -279,12 +306,14 @@ def _int_keys(obj):
 
 
 class CostPredictor:
-    """T_hat(c, P, G) = T_ref(P, G) + DeltaT_comp(c, P, G) + R_pre(f(c)) + G * R_dec(f(c)) for one backend and
-    metric.
+    """T_hat(c, P, G) = T_ref(P, G) + DeltaT_comp(c, P, G) + R_pre(f(c)[, e]) + G * R_dec(f(c)[, e]) for one backend
+    and metric.
 
-    ``predict(weights, kv, P, G)`` takes the per-layer weight bits ``weights[block][projection]`` (16, 8 or 4, in
-    the order of ``experiment_plan.PROJECTIONS``) and a KV label (the reference, ``"INT8"``, ``"INT4"``, ``"FP8"`` or
-    ``"NVFP4"``).
+    ``predict(weights, kv, P, G, events=...)`` takes the per-layer weight bits ``weights[block][projection]`` (16, 8
+    or 4, in the order of ``experiment_plan.PROJECTIONS``), a KV label (the reference, ``"INT8"``, ``"INT4"``,
+    ``"FP8"`` or ``"NVFP4"``) and, when the residual learned from them (``meta["event_names"]``), the candidate's
+    execution features e: ``transformersurgeon.export.graph_summary.execution_features(result.graph_summary)`` of
+    its export for the target. The reference and structured levels need no e.
     """
 
     def __init__(self, meta, structured, residuals):
@@ -293,24 +322,38 @@ class CostPredictor:
         self.residuals = residuals    # P -> {"pre": regressor or constant, "dec": regressor or constant}
         self.dims = plan_mod.ModelDims(**meta["dims"])
 
-    def features(self, weights, kv):
-        """(precision counts per projection type, f(c) vector in ``feature_names`` order)."""
+    @property
+    def event_names(self):
+        """Execution features e the residual learned from, in input order ([]: f(c) only)."""
+        return self.meta.get("event_names") or []
+
+    def features(self, weights, kv, events=None):
+        """(precision counts per projection type, residual input x): f(c) in ``feature_names`` order, followed by
+        ``events`` in ``event_names`` order when the residual learned from e (without ``events``, x is f(c) only)."""
         spec = plan_mod.ConfigSpec("candidate", "search", "", weights, kv)
         f = plan_mod.features(spec, self.dims, self.meta["backends"])
         columns = plan_mod.feature_columns(f, self.meta["backends"])
-        return f["precision_counts_per_type"], np.array([float(columns[k]) for k in self.meta["feature_names"]])
+        x = np.array([float(columns[k]) for k in self.meta["feature_names"]])
+        if self.event_names and events is not None:
+            x = np.concatenate([x, [float(events[name]) for name in self.event_names]])
+        return f["precision_counts_per_type"], x
 
     def residual(self, P, phase, x):
         model = self.residuals.get(P, {}).get(phase, 0.0)
         return float(model.predict(x[None])[0]) if hasattr(model, "predict") else float(model)
 
-    def predict(self, weights, kv, P, G, level="full"):
+    def predict(self, weights, kv, P, G, level="full", events=None):
         """``{"prefill", "decode", "total"}`` at prompt length P after G generated tokens (``None`` for a phase
-        that was not profiled). ``level``: ``"reference"``, ``"structured"`` or ``"full"``."""
+        that was not profiled). ``level``: ``"reference"``, ``"structured"`` or ``"full"``; ``events``: the
+        candidate's execution features e (level ``"full"`` of a residual that learned from them)."""
         s = self.structured
         if P not in s.ref_pre and P not in s.ref_cum:
             raise ValueError(f"P={P} was not profiled (profiled: {sorted(set(s.ref_pre) | set(s.ref_cum))}).")
-        counts, x = self.features(weights, kv)
+        if level == "full" and self.event_names and events is None:
+            raise ValueError("this predictor's residual learned from the execution features e "
+                             f"({', '.join(self.event_names)}): pass events, from the candidate's export "
+                             "(transformersurgeon.export.graph_summary.execution_features(result.graph_summary))")
+        counts, x = self.features(weights, kv, events)
         pre = dec = None
         if P in s.ref_pre:
             pre = s.ref_pre[P] if level == "reference" else s.prefill(counts, kv, P)
@@ -342,8 +385,9 @@ class CostPredictor:
         return cls(payload, structured, residuals)
 
 
-def fit_residuals(predictor, data, kind, warn):
-    """One regressor per (P, phase) on the E4 residuals; returns (models, residual rows)."""
+def fit_residuals(predictor, data, kind, warn, events):
+    """One regressor per (P, phase) on the E4 residuals, from f(c) and, when the predictor uses them, the execution
+    features e of each artifact (``events``); returns (models, residual rows)."""
     s = predictor.structured
     samples, rows = {}, []
     if "E4" not in data or not data["E4"].meas:
@@ -351,7 +395,11 @@ def fit_residuals(predictor, data, kind, warn):
         return {}, rows
     for (cid, P), m in sorted(data["E4"].meas.items()):
         spec = data["E4"].specs[cid]
-        counts, x = predictor.features(spec["weights"], spec["kv"])
+        e = events_of(events, cid, P)
+        if predictor.event_names and e is None:
+            warn(f"E4 {cid}: no execution features at P={P} (index_artifacts.csv); left out of the residual")
+            continue
+        counts, x = predictor.features(spec["weights"], spec["kv"], e)
         try:
             r_pre = m.pre - s.prefill(counts, spec["kv"], P) if m.pre is not None and P in s.ref_pre else None
             r_dec = None
@@ -362,7 +410,8 @@ def fit_residuals(predictor, data, kind, warn):
             warn(f"E4 {cid}: {exc}")
             continue
         samples.setdefault(P, []).append((x, r_pre, r_dec))
-        rows.append({"config_id": cid, "P": P, "b_KV": spec["kv"], "r_pre": r_pre, "r_dec_per_token": r_dec})
+        rows.append({"config_id": cid, "P": P, "b_KV": spec["kv"], "r_pre": r_pre, "r_dec_per_token": r_dec,
+                     **{f"e_{name}": value for name, value in (e or {}).items()}})
     models = {}
     for P, points in samples.items():
         models[P] = {}
@@ -385,8 +434,9 @@ def fit_residuals(predictor, data, kind, warn):
 # Validation and output
 # ----------------------------------------------------------------------------------------------------------------
 
-def evaluate(predictor, data, name, label, g_list, warn):
-    """Absolute percentage error of every level, phase, P and G for the measured configurations of ``name``."""
+def evaluate(predictor, data, name, label, g_list, warn, events):
+    """Absolute percentage error of every level, phase, P and G for the measured configurations of ``name`` (the full
+    level with each artifact's execution features e when the predictor uses them)."""
     rows = []
     if name not in data:
         return rows
@@ -396,8 +446,9 @@ def evaluate(predictor, data, name, label, g_list, warn):
         g_values = [G for G in g_list if m.cum is not None and P in s.ref_cum and G <= min(len(m.cum) - 1, s.g_max(P))]
         for level in LEVELS:
             try:
-                points = [(G, predictor.predict(spec["weights"], spec["kv"], P, G, level)) for G in g_values or [0]]
-            except KeyError as exc:
+                points = [(G, predictor.predict(spec["weights"], spec["kv"], P, G, level, events_of(events, cid, P)))
+                          for G in g_values or [0]]
+            except (KeyError, ValueError) as exc:
                 warn(f"{name} {cid}: {exc}")
                 break
             if m.pre is not None and points[0][1]["prefill"] is not None:
@@ -469,6 +520,24 @@ def print_summary(summary, label):
         print(f"    {phase:8s} P={P:<6} G={str(G):<5} {cells}")
 
 
+def residual_event_names(choice, data, events, warn):
+    """Execution features the residual learns from: all of them (``fe``), none (``f``), or, with ``auto``, all
+    when every measured E4 configuration's artifact has them."""
+    if choice == "f":
+        return []
+    measured = sorted(data["E4"].meas) if "E4" in data else []
+    missing = [(cid, P) for cid, P in measured if events_of(events, cid, P) is None]
+    names = list(next(iter(events.values()))) if events else []
+    if choice == "fe" and (not names or missing):
+        raise SystemExit(f"--residual-inputs fe: {len(missing) or 'every'} measured E4 configuration(s) have no "
+                         "execution features (the e_* columns of index_artifacts.csv, from generate_models.py)")
+    if missing and names:
+        warn(f"{len(missing)} measured E4 configuration(s) have no execution features: the residual learns from "
+             "f(c) only")
+        return []
+    return names
+
+
 def fit(args, plan, metric):
     out = Path(args.out_dir)
     warnings = []
@@ -482,13 +551,16 @@ def fit(args, plan, metric):
 
     structured = fit_structured(data, kv_ref, warn)
     names = list(plan_mod.feature_columns(data["E0"].specs["E0_ref"]["features"], plan["backends"]))
+    events = load_events(out, backend)
+    event_names = residual_event_names(args.residual_inputs, data, events, warn)
     meta = {"metric": metric, "backend": backend, "dims": plan["dims"], "backends": plan["backends"],
-            "feature_names": names, "residual_model": args.residual_model, "model": plan["model"]}
+            "feature_names": names, "event_names": event_names, "residual_model": args.residual_model,
+            "model": plan["model"]}
     predictor = CostPredictor(meta, structured, {})
-    predictor.residuals, residual_rows = fit_residuals(predictor, data, args.residual_model, warn)
+    predictor.residuals, residual_rows = fit_residuals(predictor, data, args.residual_model, warn, events)
 
-    errors = (evaluate(predictor, data, "E5", "E5 held out", g_list, warn)
-              + evaluate(predictor, data, "E4", "E4 training", g_list, warn))
+    errors = (evaluate(predictor, data, "E5", "E5 held out", g_list, warn, events)
+              + evaluate(predictor, data, "E4", "E4 training", g_list, warn, events))
     summary = summarize(errors)
 
     target = Path(args.predictor_dir or out / "predictor")
@@ -503,7 +575,8 @@ def fit(args, plan, metric):
     (target / f"warnings_{metric}.txt").write_text("\n".join(unique) + ("\n" if unique else ""))
 
     print(f"[{metric}] {backend}: E1 terms {len(structured.delta_cum) or len(structured.delta_pre)}, "
-          f"KV terms {len(structured.kv_cum) or len(structured.kv_pre)}, E4 residual samples {len(residual_rows)}")
+          f"KV terms {len(structured.kv_cum) or len(structured.kv_pre)}, E4 residual samples {len(residual_rows)}, "
+          f"residual inputs f(c){' + e' if event_names else ''}")
     print_summary(summary, "E5 held out")
     if unique:
         print(f"  {len(unique)} warning(s), see {target / f'warnings_{metric}.txt'}")
@@ -518,6 +591,9 @@ def main():
     parser.add_argument("--residual-model", choices=["gbdt", "ridge", "mean", "none"], default="gbdt",
                         help="learned correction per P: gradient-boosted trees, ridge regression, the mean "
                              "residual, or nothing (structured model only)")
+    parser.add_argument("--residual-inputs", choices=["auto", "fe", "f"], default="auto",
+                        help="what the residual learns from: f(c) and the execution features e of each artifact "
+                             "(fe), f(c) only (f), or fe when every measured E4 artifact has e (auto)")
     parser.add_argument("--results-name", default="results.csv", help="results file in every experiment folder")
     parser.add_argument("--g-list", nargs="+", type=int, default=None, help="G values to report "
                         "(default: the plan's eval_g and G_max)")
