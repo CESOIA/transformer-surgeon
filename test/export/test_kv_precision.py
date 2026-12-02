@@ -686,3 +686,279 @@ def test_qnn_kv_cache_bits_8_rejects_a_cache_it_cannot_quantise(tmp_path):
     with pytest.raises(ValueError, match="found no KV-cache write to quantise"):
         export_to_backend(_model(), cfg)
     assert not os.path.exists(cfg.output_path)
+
+
+# --------------------------------------------------------------------------- #
+# Mixed-precision weights next to a quantised cache, on each backend's runtime
+# --------------------------------------------------------------------------- #
+# What a compression search leaves (scripts/cost_predictor/generate_models.py): FP16, INT8 and INT4 layers side by
+# side in every block, each quantised the way its backend can hold it, next to each cache the backend can store.
+# The exported model must store those weights and that cache and, on the backend's own runtime, reproduce the same
+# compressed model in PyTorch: its twin, converted with the export's options (the graph the exporter traces).
+MIXED_TOKENS = [3, 17, 42, 5, 99, 7]
+_PER_CHANNEL = {"granularity": "per_channel"}
+# INT4 groups of 32: a multiple of 32 (XNNPACK) that divides the tiny model's inputs (64, 128) and Qwen2's (896, 4864).
+_PER_GROUP = {"granularity": "per_group", "group_size": 32}
+# backend: (dtype, settings per weight precision, settings of every quantised layer), as the pipeline's profiles.
+_MIXED = {
+    # The qd8 kernels: int8 per-token activations into INT8 per-channel or INT4 group weights.
+    "xnnpack": (torch.float32, {8: _PER_CHANNEL, 4: _PER_GROUP},
+                {"precision_activation": 8, "method_activation": "dynamic_per_token"}),
+    # INT4 groups as HTP's LPBQ: 4-bit multipliers of a channel scale.
+    "qnn": (torch.float32, {8: _PER_CHANNEL, 4: {**_PER_GROUP, "group_scale_bits": 4}}, {}),
+    "onnx": (torch.float16, {8: _PER_CHANNEL, 4: _PER_GROUP}, {}),
+    "tensorrt": (torch.float16, {8: _PER_CHANNEL, 4: _PER_GROUP}, {}),
+}
+_PROJECTIONS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+# Bounds of each comparison (_assert_backend_matches): (atol = rtol on the tiny model, relative logit error on a
+# pretrained one), with margin over the measured values in the comments (tiny model: max |got - expected|;
+# Qwen2.5-0.5B: relative error). XNNPACK's int8 per-token activations, a 4-bit cache (int4, nvfp4) and QNN's fixed
+# point make a deep model's rounding differences grow: a value on a rounding boundary goes the other way, and the
+# next layers carry the step on.
+MIXED_BOUNDS = {
+    # tiny 7e-6, 8e-6, 1e-3, 1e-3; Qwen2.5-0.5B 0.058, 0.0012, 0.0038, 0.0038
+    "twin": {"xnnpack": (1e-4, 0.15), "qnn": (1e-4, 0.01), "onnx": (1e-2, 0.02), "tensorrt": (1e-2, 0.02)},
+    # tiny 0.0033, 0.0063, 0.069; Qwen2.5-0.5B 0.064, 0.073, 0.13
+    "xnnpack": {"full": (2e-2, 0.15), "int8": (2e-2, 0.15), "int4": (0.2, 0.3)},
+    # tiny 0.001, 0.0015, 0.0096, 0.001; Qwen2.5-0.5B 0.005, 0.024, 0.17, 0.034
+    "onnx": {"full": (1e-2, 0.02), "int8": (1e-2, 0.05), "int4": (5e-2, 0.35), "fp8": (1e-2, 0.07)},
+    # tiny 0.002, 0.002, 0.013, 0.0034, 0.0047; Qwen2.5-0.5B 0.011, 0.032, 0.36, 0.066, 0.32
+    "tensorrt": {"full": (3e-2, 0.03), "int8": (3e-2, 0.07), "int4": (0.1, 0.6), "fp8": (3e-2, 0.15),
+                 "nvfp4": (3e-2, 0.6)},
+    # The x86 HTP simulator against the fake-quantised model: tiny 0.18, 0.17; Qwen2.5-0.5B 0.11, 0.15.
+    "qnn": {16: (0.5, 0.25), 8: (0.5, 0.3)},
+    # The fake-quantised model against the twin: tiny 0.12, 0.11; Qwen2.5-0.5B 0.17, 0.24 (an 8-bit key cache loses
+    # accuracy on Qwen2.5: a few key channels with large biases set its per-tensor step, AGENTS.md, KV cache).
+    "qnn_quantiser": {16: (0.3, 0.35), 8: (0.3, 0.45)},
+}
+
+
+def _mixed_layers(config, precisions):
+    """``(block, projection, bits)`` of every projection: the precisions take turns along a block and shift by one
+    from block to block, so neighbouring layers differ (16 leaves a layer float)."""
+    return [(block, path, precisions[(block + j) % len(precisions)])
+            for block in range(config.num_hidden_layers) for j, path in enumerate(_PROJECTIONS)]
+
+
+def _mixed_model(backend, precisions=(16, 8, 4)):
+    """The KV tests' model in the backend's dtype, its projections hard-quantised as ``_mixed_layers`` says."""
+    pytest.importorskip("torchao")   # hard quantisation stores torchao tensors
+    dtype, quant, every = _MIXED[backend]
+    model = _model(dtype)
+    manager = model_factory.FAMILIES["qwen2"].manager(model)
+    for block, path, bits in _mixed_layers(model.config, precisions):
+        if bits != 16:
+            for key, value in {"precision": bits, **quant[bits], **every}.items():
+                manager.set("quantization", key, value, criteria=[[path, block]])
+    manager.apply(hard=True, show_progress=False)
+    return model
+
+
+def _mixed_granularities(config, precisions=(16, 8, 4)):
+    """Sorted ``(bits, granularity)`` of the quantised layers, named as the exporters report them."""
+    names = {8: "per_channel", 4: f"group{_PER_GROUP['group_size']}"}
+    return sorted((bits, names[bits]) for _, _, bits in _mixed_layers(config, precisions) if bits != 16)
+
+
+def _mixed_options(backend, kv_precision="full", **options):
+    """The backend's convert options, completed as its exporter completes them (float16 graphs normalise in
+    float32, as the pipeline exports them)."""
+    user = {"max_cache_len": CACHE, "kv_precision": kv_precision, **options}
+    if _MIXED[backend][0] == torch.float16:
+        user["rmsnorm_impl"] = "rmsnorm_upcast"
+    return resolve_convert_options(backend, user)
+
+
+def _twin(backend, model, options):
+    """The compressed model converted with the export's options: the graph the exporter traces, run in PyTorch.
+    XNNPACK's quantised linears also round their input to int8 per token, as the qd8 kernels and the eager
+    compressed model do (the exporter's own torchao linears)."""
+    decoder = convert_for_export(model, options=options)["text"]
+    twin = LLMWrapper(model.get_input_embeddings(), decoder, model.lm_head).eval()
+    if backend == "xnnpack":
+        from transformersurgeon.export.backends.xnnpack import _torchao_quantize_linears
+        from transformersurgeon.export.quant_info import extract_layer_quant_info
+
+        _torchao_quantize_linears(twin, extract_layer_quant_info(twin))
+    return twin
+
+
+def _assert_mixed_matches(got, expected, bounds):
+    _assert_backend_matches(got.float().reshape(expected.shape), expected.float(), *bounds)
+
+
+@pytest.mark.parametrize("backend", [pytest.param("xnnpack", marks=caps.requires_executorch), "qnn", "onnx",
+                                     "tensorrt"])
+def test_mixed_precision_twin_is_the_compressed_model(backend):
+    """The twin each backend is compared with below is the compressed model itself: with the backend's options and
+    a float cache, token by token, it reproduces the Hugging Face forward of the mixed model."""
+    model = _mixed_model(backend)
+    with torch.no_grad():
+        expected = model(torch.tensor([MIXED_TOKENS])).logits[0]
+    got = _greedy_logits(_twin(backend, model, _mixed_options(backend)), MIXED_TOKENS)
+    _assert_mixed_matches(got, expected, MIXED_BOUNDS["twin"][backend])
+
+
+@caps.requires_executorch
+@pytest.mark.parametrize("name", ["full", "int8", "int4"])
+def test_mixed_precision_xnnpack_program_matches_pytorch(tmp_path, name):
+    """XNNPACK: INT8 per channel and INT4 in groups, both taking int8 per-token activations, float32 FP16 layers,
+    and each cache. The program holds those layers and that cache, and run in ExecuTorch token by token it
+    reproduces the twin."""
+    from executorch.runtime import Runtime
+
+    from transformersurgeon.export import export_to_backend
+    from transformersurgeon.export.backends import XNNPACKExportConfig
+
+    options = _mixed_options("xnnpack", name)
+    pte = str(tmp_path / "model.pte")
+    cfg = XNNPACKExportConfig(output_path=pte, max_seq_len=CACHE, quant_path="torchao", convert_options=options,
+                              run_weight_mismatch_check=False)
+    model = _mixed_model("xnnpack")
+    result = export_to_backend(model, cfg)
+    # The program's quantised linears: INT8 per channel, INT4 in groups.
+    assert sorted(result.quantized_layers.values()) == sorted(g for _, g in _mixed_granularities(model.config))
+    assert json.load(open(result.manifest_path))["kv_precision"] == name
+
+    method = Runtime.get().load_program(pte).load_method("forward")
+    got = torch.stack([method.execute([torch.tensor([token]), torch.tensor([t])])[0].reshape(-1)
+                       for t, token in enumerate(MIXED_TOKENS)])
+    expected = _greedy_logits(_twin("xnnpack", _mixed_model("xnnpack"), options), MIXED_TOKENS)
+    _assert_mixed_matches(got, expected, MIXED_BOUNDS["xnnpack"][name])
+
+
+@caps.requires_onnx
+@pytest.mark.parametrize("name", ["full", "int8", "int4", "fp8"])
+def test_mixed_precision_onnx_model_matches_pytorch(tmp_path, name):
+    """ONNX in float16: INT8 per channel and INT4 in groups (weight-only DequantizeLinear), FP16 layers, and each
+    cache. The graph holds those layers and that cache, and ONNX Runtime decoding token by token with its own caches
+    reproduces the twin."""
+    ort = pytest.importorskip("onnxruntime")
+    from transformersurgeon.export import export_to_backend
+    from transformersurgeon.export.backends import ONNXExportConfig
+
+    options = _mixed_options("onnx", name)
+    cfg = ONNXExportConfig(output_path=str(tmp_path / "model.onnx"), convert_options=options)
+    model = _mixed_model("onnx")
+    result = export_to_backend(model, cfg)
+    manifest = json.load(open(result.manifest_path))
+    assert sorted((q["precision"], q["granularity"]) for q in manifest["quantized_layers"].values()) == \
+        _mixed_granularities(model.config)
+    assert manifest["kv_precision"] == name
+
+    try:
+        session = ort.InferenceSession(result.onnx_path)
+    except Exception as exc:  # an onnxruntime without the opset-24 TensorScatter
+        pytest.skip(f"onnxruntime cannot load the exported model: {exc}")
+    got, caches = _run_onnx(session, manifest, MIXED_TOKENS)
+    assert {c.dtype for c in caches.values()} == {KV_PRECISIONS[name].storage_dtype(torch.float16)}
+    expected = _greedy_logits(_twin("onnx", _mixed_model("onnx"), options), MIXED_TOKENS)
+    _assert_mixed_matches(got, expected, MIXED_BOUNDS["onnx"][name])
+
+
+@caps.requires_tensorrt
+@pytest.mark.parametrize("name", ["full", "int8", "int4", "fp8", pytest.param("nvfp4", marks=caps.requires_float4)])
+def test_mixed_precision_tensorrt_engine_matches_pytorch(tmp_path, release_cuda, name):
+    """TensorRT in float16: INT8 per channel and INT4 in groups (weight-only Q/DQ), FP16 layers, and each cache in
+    rows, as the pipeline exports them. A prompt (prefill profile) and decode steps fed with the twin's greedy tokens
+    reproduce the twin on the GPU. An engine with an FP8 or NVFP4 cache next to INT8 layers builds only on Blackwell
+    or newer GPUs, so with those caches the layers are FP16 and INT4."""
+    from transformersurgeon.export import export_to_backend
+    from transformersurgeon.export.backends import TensorRTExportConfig
+    from transformersurgeon.export.backends.tensorrt.session import TensorRTLLMSession
+
+    precisions = (16, 4) if name in ("fp8", "nvfp4") else (16, 8, 4)
+    options = _mixed_options("tensorrt", name, cache_impl="io_rows")
+    prompt, steps = torch.tensor(MIXED_TOKENS[:5]), 4
+
+    wrapper = _twin("tensorrt", _mixed_model("tensorrt", precisions), options).cuda()
+    keys, values = move_to_device(build_zero_caches(wrapper.decoder), torch.device("cuda"))
+    ids, pos, expected, tokens = prompt.cuda(), torch.tensor([0]).cuda(), [], []
+    with torch.no_grad():
+        for _ in range(steps + 1):
+            logits, new_keys, new_values = wrapper(ids, pos, keys, values)
+            for cache, rows in zip(keys + values, new_keys + new_values):
+                write_cache_rows(cache, rows, pos)
+            expected.append(logits.float().cpu())
+            pos, ids = pos + ids.numel(), logits.float().argmax(-1).view(1)
+            tokens.append(int(ids))
+    del wrapper, keys, values, logits, new_keys, new_values
+    gc.collect()
+    torch.cuda.empty_cache()   # one copy of the weights on the GPU at a time
+
+    cfg = TensorRTExportConfig(output_path=str(tmp_path / "model.onnx"), max_input_len=8, convert_options=options)
+    model = _mixed_model("tensorrt", precisions)
+    result = export_to_backend(model, cfg)
+    manifest = json.load(open(result.manifest_path))
+    assert sorted((q["precision"], q["granularity"]) for q in manifest["quantized_layers"].values()) == \
+        _mixed_granularities(model.config, precisions)
+    del model
+    session = TensorRTLLMSession(result.manifest_path)
+    assert {session.caches[f"past_{which}_0"].dtype for which in ("key", "value")} == \
+        {KV_PRECISIONS[name].storage_dtype(torch.float16)}
+
+    session.prefill(prompt)
+    got = [session.logits.float().cpu()]
+    for token in tokens[:steps]:
+        session.input_ids.fill_(token)   # the next step consumes the twin's token
+        session.step()
+        got.append(session.logits.float().cpu())
+    _assert_mixed_matches(torch.stack(got), torch.stack(expected), MIXED_BOUNDS["tensorrt"][name])
+
+
+def _qnn_stored_weights(reference):
+    """Sorted ``(bits, granularity)`` of the 8- and 4-bit weights in QNN's fake-quantised model: INT8 codes per
+    channel, INT4 codes in LPBQ groups (float layers are stored as 16-bit codes, biases as 32-bit ones)."""
+    found = []
+    for node in reference.graph.nodes:
+        source = node.args[0] if node.op == "call_function" and node.args else None
+        if not (isinstance(source, torch.fx.Node) and source.op == "get_attr" and "dequantize" in str(node.target)):
+            continue   # an activation, not a stored weight
+        constants = [a for a in node.args[1:] if not isinstance(a, torch.fx.Node)]
+        if "dequantize_affine" in str(node.target):   # block size, code dtype, quant_min, quant_max
+            found.append((constants[-1].bit_length() + 1, f"group{constants[0][-1]}"))
+        elif constants[-1] == torch.int8:              # axis, quant_min, quant_max, code dtype
+            found.append((constants[2].bit_length() + 1, "per_channel"))
+    return sorted(found)
+
+
+@caps.requires_qnn
+@pytest.mark.parametrize("bits", [16, 8])
+def test_mixed_precision_qnn_program_matches_pytorch(tmp_path, bits):
+    """QNN with quant_scope="all", as the pipeline exports it: INT8 per channel and INT4 in LPBQ groups, FP16 layers
+    as 16-bit weights, 16-bit activations and a 16- or 8-bit fixed-point cache (kv_cache_bits). Run token by token on
+    Qualcomm's x86 HTP simulator, the program reproduces the fake-quantised model it was lowered from
+    (keep_reference_module), and that model stays close to the twin, whose activations and cache are float."""
+    from executorch.runtime import Runtime
+
+    from transformersurgeon.export import export_to_backend
+    from transformersurgeon.export.backends import QNNExportConfig
+
+    runtime = Runtime.get()
+    if not runtime.backend_registry.is_available("QnnBackend"):
+        pytest.skip("ExecuTorch's runtime has no QNN backend (the x86 HTP simulator)")
+    options = _mixed_options("qnn")
+    pte = str(tmp_path / "model.pte")
+    # The tiny model has no tokenizer: calibrate on token rows that fill every cache slot.
+    calibration = None if PRETRAINED else [[(i * 37 + j * 11) % 256 for j in range(CACHE)] for i in range(4)]
+    cfg = QNNExportConfig(output_path=pte, max_seq_len=CACHE, quant_scope="all", kv_cache_bits=bits,
+                          keep_reference_module=True, run_weight_mismatch_check=False, convert_options=options,
+                          calibration_token_ids=calibration)
+    model = _mixed_model("qnn")
+    result = export_to_backend(model, cfg)
+    reference = result.reference_module
+    assert _qnn_stored_weights(reference) == _mixed_granularities(model.config)
+
+    method = runtime.load_program(pte).load_method("forward")
+    got, fake_quantised = [], []
+    with torch.no_grad():
+        for t, token in enumerate(MIXED_TOKENS):
+            args = [torch.tensor([token]), torch.tensor([t])]
+            got.append(method.execute(args)[0].reshape(-1))
+            out = reference(*args)
+            fake_quantised.append((out[0] if isinstance(out, (tuple, list)) else out).reshape(-1))
+    got, fake_quantised = torch.stack(got), torch.stack(fake_quantised)
+    _assert_mixed_matches(got, fake_quantised, MIXED_BOUNDS["qnn"][bits])
+    expected = _greedy_logits(_twin("qnn", _mixed_model("qnn"), options), MIXED_TOKENS)
+    _assert_mixed_matches(fake_quantised, expected, MIXED_BOUNDS["qnn_quantiser"][bits])

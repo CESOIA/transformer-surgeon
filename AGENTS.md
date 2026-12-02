@@ -39,9 +39,11 @@ passes with: torch 2.14.1 with CUDA 13.0, transformers 5.22.1, torchao 0.18, Exe
 torch 2.15), ONNX 1.23 with ONNX Runtime 1.31, TensorRT 11.4, plus the packages the scripts and benchmarks import.
 QNN exports also need Qualcomm's QNN SDK: `scripts/executorch/qnn/install_qnn_sdk.sh` downloads the version
 ExecuTorch was built against (2.37 for 1.5.1) and LLVM's libc++/libunwind that its x86 libraries need, and makes
-the environment set `QNN_SDK_ROOT` and `LD_LIBRARY_PATH` on activation. Running a QNN program needs a Snapdragon
-device. Older development machines keep one environment per backend (`py312_tensorrt`, `py312_executorch_xnnpack`,
-`py310-executorch-qnn` with ExecuTorch 1.3.1); the QNN exporter supports both ExecuTorch versions.
+the environment set `QNN_SDK_ROOT` and `LD_LIBRARY_PATH` on activation. A QNN program runs on a Snapdragon device
+or, slowly, on the host: with the environment activated, ExecuTorch's Python runtime (`Runtime.get().load_program`)
+runs it on Qualcomm's x86 HTP simulator. Older development machines keep one environment per backend
+(`py312_tensorrt`, `py312_executorch_xnnpack`, `py310-executorch-qnn` with ExecuTorch 1.3.1); the QNN exporter
+supports both ExecuTorch versions.
 
 `--kv-model NAME` (`test/conftest.py`) is the one opt-in download: the KV-cache export tests then run on that
 pretrained Qwen2-family checkpoint (`test/_helpers/model_factory.py::kv_model`) instead of the tiny Qwen2, with
@@ -49,6 +51,20 @@ relative-error bounds measured on Qwen2.5-0.5B (`ONNX_ERROR`, `ENGINE_ERROR`, `C
 ONNX Runtime and the eager references run on the CPU in fp32; the TensorRT test keeps one fp16 copy of the weights
 on the GPU at a time and frees it after each case. Qwen2.5-0.5B in `py312_tensorrt` on an RTX 4070 Laptop (8 GB):
 about 5 minutes for the CPU tests and 7 for the five TensorRT engines, at most 1.8 GB of GPU memory.
+
+The same file's `test_mixed_precision_*` export what `scripts/cost_predictor/generate_models.py` exports: FP16, INT8
+and INT4 projections side by side in every block, quantised with each backend's settings (XNNPACK: INT8 per
+channel and INT4 in groups of 32, both with int8 per-token activations; QNN: INT4 as LPBQ, `quant_scope="all"`;
+ONNX and TensorRT: weight-only, float16), next to each cache the backend stores (QNN: `kv_cache_bits` 16 and 8).
+Each checks that the artifact stores those weights and that cache, runs it on the backend's runtime (ExecuTorch,
+ONNX Runtime, a TensorRT engine, QNN's x86 HTP simulator) and compares it with its twin: the compressed model
+converted with the export's options and the same cache (`_twin`; XNNPACK's with the same int8 activations), which
+`test_mixed_precision_twin_is_the_compressed_model` checks against the compressed model's Hugging Face forward.
+QNN's program is compared with its fake-quantised reference module, and that module with the twin. Bounds:
+`MIXED_BOUNDS`, with the measured values. Tiny model: 18 tests, about 3 minutes. Qwen2.5-0.5B, one process per
+test (2026-12-01): about 40 minutes, up to 18 GB of RAM (QNN; XNNPACK 12 GB); relative logit error against the twin
+0.5–7 % (XNNPACK 6–7 %, its int8 activations), 13–36 % with a 4-bit cache, and QNN's simulator 11–15 % from its
+fake-quantised model, which is 17 % (16-bit cache) and 24 % (8-bit) from the twin.
 
 ---
 
