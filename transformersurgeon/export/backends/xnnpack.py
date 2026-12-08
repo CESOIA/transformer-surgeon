@@ -25,7 +25,8 @@ class XNNPACKExportConfig(BackendExportConfig):
         ``linear_quantization`` entry of ``export/operations.py``):
         ``"pt2e"`` (default) or ``"torchao"``.
     calibration_token_ids: token-id sequences used to calibrate activation
-        observers (``None``: a few built-in sentences).
+        observers (``None``: a few built-in sentences; random tokens, with a
+        warning, for a model without a tokenizer).
     """
 
     backend: str = "xnnpack"

@@ -6,6 +6,7 @@ the compression step (so the device uses the same numbers as the compressed
 model).
 """
 
+import warnings
 from typing import Any
 
 import torch
@@ -364,7 +365,8 @@ def calibrate_pt2e_observers(
     histograms because the distribution of gate_proj / up_proj outputs with
     uniformly-random token IDs is very different from real text.  Tokenizing a
     small set of fixed sentences produces realistic activation distributions for
-    all observers.  Falls back to random passes if the tokenizer cannot be loaded.
+    all observers.  Falls back to random passes, with a warning, if the tokenizer
+    cannot be loaded or gives no tokens (a model folder without tokenizer files).
 
     For ``io_*`` cache modes the prepared graph also takes KV caches; we detect
     this from ``example_inputs`` (len > 2) and pass fresh zero caches per step.
@@ -386,10 +388,13 @@ def calibrate_pt2e_observers(
         return tuple([t.clone() for t in group] for group in cache_template)
 
     token_batches: list[list[int]] = []
+    source = None  # where the token ids come from, named by the warning below
     user_ids = getattr(config, "calibration_token_ids", None)
     if user_ids is not None:
+        source = "calibration_token_ids"
         token_batches = [[int(t) for t in seq][:max_pos] for seq in user_ids]
     elif model_name:
+        source = f"the tokenizer of {model_name!r}"
         try:
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(model_name)
@@ -398,6 +403,13 @@ def calibrate_pt2e_observers(
                 token_batches.append(ids[:max_pos])
         except Exception:
             pass
+    # An empty sequence runs no pass. For a folder without tokenizer files, transformers 5.22 returns a tokenizer that
+    # encodes every sentence to nothing instead of raising. With no pass at all, no activation observer gets a range:
+    # QNN programs compute garbage, and LPBQ weight observers fail in convert_pt2e.
+    token_batches = [ids for ids in token_batches if ids]
+    if source is not None and not token_batches:
+        warnings.warn(f"PT2E calibration: no tokens from {source}; calibrating with random tokens, which give "
+                      "poorer activation ranges. Pass calibration_token_ids (token ids of real text).")
 
     def _reset_mutable_caches():
         for name, buf in prepared.named_buffers():
@@ -416,7 +428,6 @@ def calibrate_pt2e_observers(
                     inp = torch.tensor([[token_id]] if add_batch_dim else [token_id], dtype=torch.long)
                     pos = torch.tensor([pos_i], dtype=torch.long)
                     prepared(inp, pos, *_fresh_caches())
-            _reset_mutable_caches()
         else:
             for _ in range(32):
                 rand_shape = (1, 1) if add_batch_dim else (1,)
@@ -424,6 +435,8 @@ def calibrate_pt2e_observers(
                 # Cache slots are 0 .. max_seq_len - 1 (randint's high is exclusive).
                 rand_pos = torch.randint(0, max_pos, (1,), dtype=torch.long)
                 prepared(rand_ids, rand_pos, *_fresh_caches())
+        # Leave the KV-cache buffers empty: the converted model keeps them.
+        _reset_mutable_caches()
 
 
 __all__ = ["inject_scales_into_pt2e_observers", "calibrate_pt2e_observers"]

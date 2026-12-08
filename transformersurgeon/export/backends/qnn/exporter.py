@@ -139,8 +139,9 @@ class QNNExportConfig(BackendExportConfig):
     # kv_precision="full". Not yet validated on a device.
     kv_cache_bits: int | tuple = field(default_factory=lambda: config_default("qnn", "kv_cache_bits"))
     # Token-id sequences for PT2E activation calibration (each decoded from position 0
-    # with the KV cache filling up). None = a few built-in sentences. Use real text
-    # from the target distribution: static 16-bit ranges come only from these.
+    # with the KV cache filling up). None = a few built-in sentences (random tokens,
+    # with a warning, for a model without a tokenizer). Use real text from the
+    # target distribution: static 16-bit ranges come only from these.
     calibration_token_ids: Any = None
 
     def __post_init__(self):

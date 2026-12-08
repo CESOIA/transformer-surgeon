@@ -387,6 +387,43 @@ def test_qnn_float_linear_next_to_a_quantised_one_reads_dequantised_values(tmp_p
     assert relative(got, fake_quantised) < 5e-2      # measured 0.015: the float linears' inputs rounded to 8 bits
 
 
+@caps.requires_qnn
+def test_qnn_export_of_a_model_folder_without_a_tokenizer_is_calibrated(tmp_path):
+    """A model loaded from a folder without tokenizer files (as generate_models.py --tiny writes it), exported without
+    calibration_token_ids: the built-in sentences give no tokens, so calibration runs on random tokens. It used to
+    run no pass at all: the 4-bit block-quantised (LPBQ) MLP failed in convert_pt2e ("Expecting original_dtype to be
+    populated"), and without such layers the program computed garbage."""
+    from transformersurgeon.export.backends import QNNExportConfig
+
+    folder = tmp_path / "model"
+    base = _model()
+    base.save_pretrained(folder)  # config and weights only
+    model = type(base).from_pretrained(folder).eval()
+    manager = FAMILIES["qwen2"].manager(model)
+    for key, value in {"precision": 4, "granularity": "per_group", "group_size": 32, "group_scale_bits": 4}.items():
+        manager.set("quantization", key, value, criteria="mlp")
+    manager.apply(hard=True, show_progress=False)
+    options = {"max_cache_len": CACHE}
+    cfg = QNNExportConfig(output_path=str(tmp_path / "model.pte"), soc_model="SM8850", max_seq_len=CACHE,
+                          quant_scope="all", keep_reference_module=True, convert_options=options,
+                          run_weight_mismatch_check=False, verbose=False)
+    with pytest.warns(UserWarning, match="random tokens"):
+        reference = export_to_backend(_components(model, options), cfg).reference_module
+
+    def logits(module):
+        out = []
+        with torch.no_grad():
+            for pos, tok in enumerate([3, 17, 42, 5, 99, 7]):
+                o = module(torch.tensor([tok]), torch.tensor([pos]))
+                out.append((o[0] if isinstance(o, (tuple, list)) else o).float().reshape(-1))
+        return torch.stack(out)
+
+    eager = logits(build_wrapper(_components(model, options)).eval())
+    fake_quantised = logits(reference)
+    # Measured 0.046 (16-bit activations with ranges from random tokens); uncalibrated ranges give about 1.
+    assert ((fake_quantised - eager).norm() / eager.norm()).item() < 0.1
+
+
 # --------------------------------------------------------------------------- #
 # Backend graph passes
 # --------------------------------------------------------------------------- #
