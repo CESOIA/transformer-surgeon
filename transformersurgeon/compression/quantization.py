@@ -77,9 +77,9 @@ class Quantizer(Compressor):
             validate_quantization_eps(eps)
             validate_quantization_granularity(granularity)
             validate_quantization_group_scale_bits(self.group_scale_bits)
-            if self.group_scale_bits is not None and (granularity != "per_group" or method != "vanilla"):
+            if self.group_scale_bits is not None and (granularity != "per_group" or method not in ("vanilla", "gptq")):
                 raise NotImplementedError("group_scale_bits (LPBQ-style group scales) needs "
-                                          "granularity='per_group' and method='vanilla'.")
+                                          "granularity='per_group' and method='vanilla' or 'gptq'.")
             self.config["group_scale_bits"] = self.group_scale_bits
 
             self.config["method"] = method
@@ -124,8 +124,8 @@ class Quantizer(Compressor):
                         calibration_kwargs = {**calibration_kwargs, "covariance": V @ C @ V.T}
 
                     if granularity == "per_group":
-                        if method != "vanilla":
-                            raise NotImplementedError("per_group granularity is only implemented for method='vanilla'.")
+                        if method not in ("vanilla", "gptq"):
+                            raise NotImplementedError("per_group granularity is only implemented for method='vanilla' and 'gptq'.")
                         calibration_kwargs["group_size"] = self.group_size
                         if self.group_scale_bits is not None:
                             calibration_kwargs["group_scale_bits"] = self.group_scale_bits
@@ -372,8 +372,6 @@ def _apply_hard_quantization(module, method, precision, granularity, group_size,
 
     if not (isinstance(precision, int) and 2 <= precision <= 8):
         raise ValueError(f"Hard quantization needs an int precision in [2, 8]; got {precision!r}.")
-    if method == "gptq" and granularity == "per_group":
-        raise NotImplementedError("GPTQ with per_group granularity is not implemented.")
 
     targets = [(module, "weight", calibration_kwargs)]
     V = getattr(module, "linear_V", None)
